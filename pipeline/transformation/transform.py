@@ -70,6 +70,11 @@ TABLES: dict[str, tuple[str, ...]] = {
         "id", "batch_id", "expense_type", "amount", "expense_date",
         "description", "created_at",
     ),
+    "market_price_reports": (
+        "id", "location", "price_min", "price_max", "price_unit", "reported_date",
+        "reported_location", "summary", "confidence", "sources", "checked_at",
+        "expires_at", "status", "error_message", "created_at",
+    ),
 }
 
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
@@ -83,6 +88,9 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "expenses": (
         "id", "expense_type", "amount", "expense_date", "created_at",
     ),
+    "market_price_reports": (
+        "id", "location", "checked_at", "expires_at", "status", "created_at",
+    ),
 }
 
 UUID_FIELDS = {"id", "batch_id"}
@@ -90,18 +98,24 @@ DECIMAL_FIELDS = {
     "pig_batches": ("start_weight", "current_weight"),
     "feed_records": ("quantity_kg",),
     "expenses": ("amount",),
+    "market_price_reports": ("price_min", "price_max"),
 }
 DATE_FIELDS = {
     "pig_batches": ("date_acquired",),
     "feed_records": ("feeding_date",),
     "vaccination_records": ("vaccination_date", "next_due_date"),
     "expenses": ("expense_date",),
+    "market_price_reports": ("reported_date",),
 }
 TEXT_FIELDS = {
     "pig_batches": ("batch_code", "breed", "status"),
     "feed_records": ("feed_type", "notes"),
     "vaccination_records": ("vaccine_name", "administered_by", "dosage", "notes", "status"),
     "expenses": ("expense_type", "description"),
+    "market_price_reports": (
+        "location", "price_unit", "reported_location", "summary", "confidence",
+        "sources", "status", "error_message",
+    ),
 }
 LOG_FIELDS = (
     "transformation_run_id", "pipeline_run_id", "transformation_status",
@@ -169,6 +183,38 @@ def read_metadata(path: Path) -> dict[str, Any]:
     if run_id in {".", ".."} or ".." in run_id:
         raise TransformError("Unsafe pipeline_run_id")
     return value
+
+
+def read_fixture_context(path, metadata, accepted, raw_counts, quarantine, duplicates):
+    """Explicit operator declaration for an isolated synthetic extraction only."""
+    try:
+        context = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(context, dict):
+            raise ValueError("context must be an object")
+        if context.get("pipeline_run_id") != metadata["pipeline_run_id"]:
+            raise ValueError("fixture run ID does not match extraction audit")
+        if context.get("test_fixture") is not True or context.get("provenance") != "synthetic_test_fixture":
+            raise ValueError("explicit synthetic fixture declaration required")
+        if context.get("expected_table_counts") != raw_counts or quarantine or any(duplicates.values()):
+            raise ValueError("fixture counts or clean-record requirements not met")
+        batches = accepted["pig_batches"]
+        if not batches or any(not row.get("batch_code", "").startswith("TEST-") for row in batches):
+            raise ValueError("expected synthetic TEST- batch codes")
+        if sum(Decimal(row["current_weight"]) for row in batches) != Decimal(str(context["expected_total_batch_weight"])):
+            raise ValueError("fixture weight mismatch")
+        reports = accepted["market_price_reports"]
+        if len(reports) != 1:
+            raise ValueError("expected one synthetic price report")
+        report = reports[0]
+        if report.get("id") != context.get("market_price_report_id") or "synthetic" not in report.get("summary", "").casefold() or not any(marker in report.get("summary", "").casefold() for marker in ("test only", "testing only")):
+            raise ValueError("synthetic market report identity/provenance mismatch")
+        for field in ("price_min", "price_max"):
+            if Decimal(report[field]) != Decimal(str(context[field])):
+                raise ValueError("fixture market price mismatch")
+        context["_external_fixture_validated"] = True
+        return context
+    except (OSError, ValueError, TypeError, KeyError, InvalidOperation) as exc:
+        raise TransformError(f"Invalid explicit test financial context: {exc}") from exc
 
 
 def load_csv(path: Path, table: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -610,13 +656,22 @@ def transform(args: argparse.Namespace) -> dict[str, Any]:
             args.input_dir, metadata
         )
         raw_counts = {table: int(profiles[table]["rows_read"]) for table in TABLES}
+        financial_context = metadata.get("financial_context")
+        if getattr(args, "financial_context", None):
+            financial_context = read_fixture_context(args.financial_context, metadata, accepted, raw_counts, quarantine, duplicate_counts)
+        elif isinstance(financial_context, dict):
+            financial_context = {k: v for k, v in financial_context.items() if k != "_external_fixture_validated"}
         transformed, feed_summary, expense_summary, farm_expense_summary = apply_business_rules(
-            accepted, pipeline_run_id, window_start, window_end
+            accepted, pipeline_run_id, window_start, window_end, as_of=started,
+            financial_context=financial_context,
         )
         summary_counts = validate_outputs(
             raw_counts, transformed, quarantine, duplicate_counts,
             feed_summary, expense_summary, farm_expense_summary, rule_counts,
+            financial_context=financial_context,
         )
+        financial_summary = transformed["estimated_profit"][0]
+        finance_approved = financial_summary.get("approval_status") == "APPROVED"
         transformation_status = "WARNING" if quarantine else "PASS"
         decision = "MANUAL REVIEW" if quarantine else "APPROVED"
         output_parent.mkdir(parents=True, exist_ok=True)
@@ -641,13 +696,18 @@ def transform(args: argparse.Namespace) -> dict[str, Any]:
                     if values["input_records"] else 0.0
                     for table, values in summary_counts.items()
                 },
-                "action": "Any quarantined row requires MANUAL REVIEW; no quarantined bundle is automatically approved.",
+                "action": "Any quarantined row requires MANUAL REVIEW. Financial approval is independent of transformation approval.",
             },
             "summary_rows": {
                 "feed_summary": len(feed_summary),
                 "expense_summary": len(expense_summary),
                 "farm_expense_summary": len(farm_expense_summary),
+                "batch_revenue_summary": len(transformed["batch_revenue_summary"]),
+                "estimated_profit": len(transformed["estimated_profit"]),
             },
+            "financial_estimate": financial_summary,
+            "financial_approval_status": financial_summary.get("approval_status"),
+            "explicit_fixture_context": str(args.financial_context) if getattr(args, "financial_context", None) else None,
             "farm_level_expense_records": sum(
                 1 for row in transformed["expenses"] if not (row.get("batch_id") or "").strip()
             ),
@@ -669,8 +729,12 @@ def transform(args: argparse.Namespace) -> dict[str, Any]:
             "quarantined_records": len(quarantine),
             "duplicate_copies_removed": sum(duplicate_counts.values()),
             "validation_results": {"transformation": transformation_status, "handover": decision},
-            "warnings": ["Quarantined rows require review"] if quarantine else [],
-            "message": "Transformation output published" if not quarantine else "Output published with quarantined rows; review required",
+
+            "warnings": (
+                (["Quarantined rows require review"] if quarantine else [])
+
+            ),
+            "message": "Output published; manual review required" if quarantine else "Transformation output published",
         }
         write_package_log(temp_dir, log_record)
         publish_outputs(temp_dir, target_dir)
@@ -719,7 +783,8 @@ def transform(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input-dir", required=True, type=Path, help="Folder containing the four extraction CSV files")
+    parser.add_argument("--input-dir", required=True, type=Path, help="Folder containing the five extraction CSV files")
+    parser.add_argument("--financial-context", type=Path, help="Explicit isolated synthetic fixture declaration JSON")
     parser.add_argument("--metadata", required=True, type=Path, help="Approved extraction metadata JSON file")
     parser.add_argument(
         "--output-dir",

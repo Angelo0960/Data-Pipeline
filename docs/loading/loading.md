@@ -7,6 +7,8 @@ The objective of this stage is to load the validated and transformed dataset int
 
 The pipeline uses batch processing, where data is loaded in scheduled and bounded batches. Streaming, micro-batch, and real-time loading are outside the scope of this stage.
 
+> **Implementation note:** Sections 1–9 describe the Stage 3 target requirements and proposed controls; they do not mean every control is implemented. The implementation-status addendum after Section 8 records current repository behavior and known gaps. Where the target design differs from the implementation, use that addendum to distinguish the two.
+
 ### 1. Load Source and Target Specification
 
 #### 1.1 Load Input
@@ -30,13 +32,18 @@ The expected input files are:
   `expenses_transformed.csv`              Validated expense records
 
   `feed_summary.csv`                      Feed-consumption totals grouped by
-                                          batch
+                                          batch and reporting window
 
-  `expense_summary.csv`                   Expense totals grouped by batch
+  `expense_summary.csv`                   Expense totals grouped by batch and
+                                          reporting window
 
-  `expense_type_summary.csv`              Expense totals grouped by expense
-                                          type
+  `farm_expense_summary.csv`              Farm-level expense totals grouped by
+                                          expense type, including record count
   ---------------------------------------------------------------------------
+
+The bundle also requires two run-control files: `transformation_metadata.json`
+and `transformation_log.csv`. These are not data CSVs. Other transformation
+outputs are not load inputs unless the project separately approves their scope.
 
 Each load must be associated with its transformation run ID, pipeline
 run ID, batch ID, and reporting window. These identifiers are recorded
@@ -130,7 +137,7 @@ below.
                                                         grouped by batch and
                                                         reporting window
 
-                             7 `expense_type_summary`   Expense totals
+                             7 `farm_expense_summary`   Expense totals
                                                         grouped by expense
                                                         type and reporting
                                                         window
@@ -232,7 +239,7 @@ A child record with a non-null `batch_id` that does not match a row in
                                           `run_id`                            reporting
                                                                               window
 
-  `expense_type_summary`   Aggregate      `expense_type`,   `total_amount`    Stores expense
+  `farm_expense_summary`   Aggregate      `expense_type`,   `total_amount`    Stores expense
                                           `window_start`,                     totals grouped
                                           `window_end`,                       by expense
                                           `run_id`                            type
@@ -297,7 +304,7 @@ existing records when the same source identifier is received again.
                                                          `window_end`,     
                                                          `run_id`          
 
-  `expense_type_summary`   Incremental by Upsert         `expense_type`,   Roll back the
+  `farm_expense_summary`   Incremental by Upsert         `expense_type`,   Roll back the
                            run/window                    `window_start`,   batch and stop
                                                          `window_end`,     
                                                          `run_id`          
@@ -339,7 +346,7 @@ The load order follows the parent-child relationships:
 4.  Load `expenses`.
 5.  Load `feed_summary`.
 6.  Load `expense_summary`.
-7.  Load `expense_type_summary`.
+7.  Load `farm_expense_summary`.
 
 The parent table must be available before child records that reference
 it are loaded. Child records with an unmatched non-null `batch_id` are
@@ -418,9 +425,9 @@ The load receives the following seven files from the transformation stage. They 
 |          4 | `expenses_transformed.csv`            | `expenses`             | Validated farm-level and batch-related expense records         |
 |          5 | `feed_summary.csv`                    | `feed_summary`         | Feed-consumption totals grouped by batch and reporting window  |
 |          6 | `expense_summary.csv`                 | `expense_summary`      | Expense totals grouped by batch and reporting window           |
-|          7 | `expense_type_summary.csv`            | `expense_type_summary` | Expense totals grouped by expense type and reporting window    |
+|          7 | `farm_expense_summary.csv`            | `farm_expense_summary` | Expense totals grouped by expense type and reporting window    |
 
-All seven files must belong to the same approved handover. The expected count for each file must come from the transformation handover metadata, not from an estimate made during loading.
+All seven CSVs must belong to the same approved handover. The bundle must also contain `transformation_metadata.json` and `transformation_log.csv`. The expected detail counts come from transformation metadata, not estimates made during loading.
 
 ### 4.3 Validation Procedure
 
@@ -478,7 +485,7 @@ and rollback rules in Section 8 of the Lab 5 documentation.
 
   Summary-Key         `feed_summary`,                   Prevent duplicate No duplicate summary key exists for the defined grouping fields, reporting    Critical
   Uniqueness          `expense_summary`, and            aggregate rows    window, and `run_id`                                                          
-                      `expense_type_summary`                                                                                                            
+                      `farm_expense_summary`
 
   Referential         `feed_records.batch_id`,          Prevent orphan    Every non-null child `batch_id` matches a parent `pig_batches.id`; permitted  Critical
   Integrity           `vaccination_records.batch_id`,   child records     null farm-level expense batch IDs remain null                                 
@@ -492,7 +499,7 @@ and rollback rules in Section 8 of the Lab 5 documentation.
 
   Detail-to-Summary   `feed_summary`,                   Confirm that the  Loaded summary row counts and values match the corresponding approved         Critical
   Reconciliation      `expense_summary`, and            summary outputs   transformed summary files for the same reporting window and run               
-                      `expense_type_summary`            were loaded                                                                                     
+                      `farm_expense_summary`            were loaded
                                                         accurately                                                                                      
 
   Load Error Review   Load execution logs and     Identify failed   Every failed or rejected record is counted and has a recorded reason; no      Critical
@@ -958,10 +965,50 @@ The load process determines whether a batch is approved, requires manual review,
 | `expenses` | Primary key uniqueness and `batch_id` relationship validation | PASS when all non-NULL batch references are valid |
 | `feed_summary` | Record count and feed quantity reconciliation | PASS when summary values match the loaded feed records |
 | `expense_summary` | Expense total reconciliation | PASS when summary totals match the loaded expense records |
-| `expense_type_summary` | Expense category and amount reconciliation | PASS when category totals match the loaded expense records |
+| `farm_expense_summary` | Expense category and amount reconciliation | PASS when category totals match the loaded expense records |
 | Overall Load | All critical checks and record reconciliation | APPROVED when all critical checks pass and received records equal loaded records plus rejected records |
 
 After a successful load, the pipeline records the final batch status, record counts, validation results, and completion timestamp. The ETL administrator can use the load logs to monitor the process and confirm that the updated data is available for reporting and analysis.
+
+### Implementation Status and Readiness (Current Repository)
+
+This section supplements the Stage 3 requirements above with the current loader behavior described by the repository source. It is not evidence of a live PostgreSQL load.
+
+#### Current Loader Contract
+
+- The loader source is `pipeline/transformation/load.py`. The orchestrator invokes `python -m pipeline.load`, but `pipeline/load.py` is absent. The migration expected at `pipeline/migrations/001_pipeline_load.sql` and a root `requirements.txt` are also absent. Therefore, the documented end-to-end load is not currently runnable from the repository. The destination is a separate PostgreSQL database, configured through `PIPELINE_DATABASE_URL`, with intended schema `prepapig_etl`.
+- The bundle directory is `pipeline/data/transformed/<pipeline_run_id>/` and contains seven CSVs: `pig_batches_transformed.csv`, `feed_records_transformed.csv`, `vaccination_records_transformed.csv`, `expenses_transformed.csv`, `feed_summary.csv`, `expense_summary.csv`, and `farm_expense_summary.csv`. It also requires `transformation_metadata.json` and a one-record `transformation_log.csv`.
+- The loader requires matching run IDs, `PASS` / `APPROVED` handover status, zero quarantined rows, all seven files, and matching detail counts when accepted counts are supplied in metadata. It validates detail IDs, batch references, and summary arithmetic before database writes. Summary window consistency is not fully checked.
+- Transformation outputs such as market-price reports, batch-revenue summaries, estimated profit, quality reports, quarantine records, and transformation audit outputs are not part of the loader's required files and are not written by it. Persisting these outputs requires a separate scope decision.
+- The target contract has four detail tables and three summary tables: `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, `feed_summary`, `expense_summary`, and `farm_expense_summary`. Farm-level expenses retain a NULL `batch_id` and are summarized separately. The loader writes `pipeline_run_id`, `transformation_run_id`, typed columns, and the original CSV row in `source_record` JSONB. Actual database constraints, indexes, and types remain unverified because the migration is absent.
+
+#### Run, Replacement, and Failure Semantics
+
+- `pipeline_run_id` is the loader's replacement scope; `transformation_run_id` identifies the transformation. The loader does not consume a separate `batch_id` or validate a batch reporting window from metadata. Add those fields through the handover, loader, and audit schema only if required by the final project contract.
+- The loader replaces rows for the selected `pipeline_run_id` in one transaction: it deletes that run's summaries and detail rows, then inserts the parent batches, child details, and summaries. Other run IDs are untouched. This is not source-ID upsert behavior. A transaction failure rolls back the replacement and preserves the previously committed rows for that run.
+- The loader rejects an invalid bundle as a whole; it does not write individual rejected rows or maintain row-level inserted, updated, and rejected counts. The `records_received = records_inserted + records_updated + records_rejected` equation must not be presented as an implemented row-level reconciliation.
+- Retries are manual after the cause is corrected. No automatic retry count/backoff or same-run concurrency lock is implemented. Do not claim that concurrent attempts for one `pipeline_run_id` are safely serialized.
+
+#### Implemented Checks and Remaining Validation Gaps
+
+The loader checks the approved bundle, detail identifiers and relationships, required file columns, available detail counts, and feed/expense summary arithmetic before opening the transaction. It checks that `prepapig_etl.load_runs` exists before writing. It does not currently provide a full target-schema/permission/storage preflight, a same-run duplicate/concurrency guard, or post-insert database readback and reconciliation. Input checks and pre-insert summary calculations do not prove that stored database rows match the approved files. No live database connection or load has been verified.
+
+#### Current Audit and Status
+
+Each attempt has a `load_run_id` and records `pipeline_run_id`, `transformation_run_id`, `SUCCESS` / `FAILED`, start/end timestamps, per-file row counts, bundle directory, and a sanitized error message. The local JSON audit defaults to `data/logs/load/audit/` and can be redirected with `PIPELINE_LOAD_LOG_DIR`; the loader also attempts to record the run in `prepapig_etl.load_runs`. A migration is required for the database ledger. The loader does not separately record `batch_id`, table-level insert/update/reject totals, pre/post check results, or a verified code version. `APPROVED` is the transformation handover decision, not a load status; the loader does not implement `WARNING` or `MANUAL REVIEW` statuses.
+
+Retention periods such as 90 days for operational logs and one year for audit history are proposed policies, not implemented cleanup behavior. Confirm them with the project lead/database administrator. The loader does not create individual rejected-row files; logs must not expose credentials or connection strings.
+
+#### Readiness Items
+
+Before describing Stage 3 as complete or runnable:
+
+1. Supply or correct the `pipeline.load` entry point, the PostgreSQL dependency manifest, and the migration at the path expected by the loader.
+2. Apply the migration to a disposable PostgreSQL database and verify the seven target tables, run-scoped keys, same-run foreign keys, constraints, indexes, and `load_runs` ledger.
+3. Implement or explicitly defer the permission/schema/storage prechecks, same-run concurrency protection, and post-load database readback reconciliation.
+4. Decide whether a separate `batch_id` and reporting-window metadata are required; if so, carry and validate them end to end.
+5. Add integration tests against disposable PostgreSQL for successful load, same-run replacement, isolation of other runs, invalid bundles, rollback, and readback mismatch. Do not use production or Supabase for these tests.
+6. Record actual test and load results only after executing the checks. A corrected document alone does not prove the loader works; dashboard, presentation, team-role, and issue-to-commit evidence are separate final-project deliverables.
 
 ## 9. Common Load Problems and Mitigation
 

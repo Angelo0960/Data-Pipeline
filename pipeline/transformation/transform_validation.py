@@ -11,15 +11,26 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .business_rules import validate_summaries
+    from .business_rules import (
+        BATCH_REVENUE_COLUMNS,
+        ESTIMATED_PROFIT_COLUMNS,
+        validate_summaries,
+        validate_financial_estimates,
+    )
 except ImportError:
-    from pipeline.transformation.business_rules import validate_summaries
+    from pipeline.transformation.business_rules import (
+        BATCH_REVENUE_COLUMNS,
+        ESTIMATED_PROFIT_COLUMNS,
+        validate_summaries,
+        validate_financial_estimates,
+    )
 
 TABLE_FILES = {
     "pig_batches": "pig_batches_transformed.csv",
     "feed_records": "feed_records_transformed.csv",
     "vaccination_records": "vaccination_records_transformed.csv",
     "expenses": "expenses_transformed.csv",
+    "market_price_reports": "market_price_reports_transformed.csv",
 }
 
 
@@ -36,11 +47,14 @@ def validate_outputs(
     expense_summary: list[dict[str, str]],
     farm_expense_summary: list[dict[str, str]],
     rule_counts: dict[str, Counter[str]] | None = None,
+    financial_context: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, int]]:
     errors: list[str] = []
     counts: dict[str, dict[str, int]] = {}
     parents = {row["id"] for row in transformed["pig_batches"]}
     for table, rows in transformed.items():
+        if table not in raw_counts:
+            continue
         ids = [row.get("id", "") for row in rows]
         if len(ids) != len(set(ids)):
             errors.append(f"{table}: duplicate primary keys remain")
@@ -50,7 +64,7 @@ def validate_outputs(
             codes = [row.get("batch_code", "").strip() for row in rows]
             if len(codes) != len(set(codes)):
                 errors.append("pig_batches: duplicate batch_code values remain")
-        else:
+        elif table in {"feed_records", "vaccination_records", "expenses"}:
             for row in rows:
                 batch_id = (row.get("batch_id") or "").strip()
                 if (table != "expenses" and not batch_id) or (batch_id and batch_id not in parents):
@@ -71,6 +85,11 @@ def validate_outputs(
     errors.extend(validate_summaries(
         transformed["feed_records"], transformed["expenses"], feed_summary,
         expense_summary, farm_expense_summary,
+    ))
+    errors.extend(validate_financial_estimates(
+        transformed["pig_batches"], transformed["expenses"],
+        transformed["batch_revenue_summary"], transformed["estimated_profit"],
+        financial_context=financial_context,
     ))
     if errors:
         raise OutputValidationError("; ".join(dict.fromkeys(errors)))
@@ -116,6 +135,10 @@ def write_outputs(
               ["batch_id", "total_expense", "pipeline_run_id", "window_start", "window_end"])
     write_csv(folder / "farm_expense_summary.csv", farm_expense_summary,
               ["expense_type", "record_count", "total_expense", "pipeline_run_id", "window_start", "window_end"])
+    write_csv(folder / "batch_revenue_summary.csv", transformed["batch_revenue_summary"],
+              list(BATCH_REVENUE_COLUMNS))
+    write_csv(folder / "estimated_profit.csv", transformed["estimated_profit"],
+              list(ESTIMATED_PROFIT_COLUMNS))
     write_csv(folder / "quarantine.csv", quarantine,
               ["pipeline_run_id", "table_name", "source_row", "source_id", "batch_id", "rule_id", "field", "reason", "record_json"])
     quality_rows: list[dict[str, str]] = []
@@ -127,6 +150,7 @@ def write_outputs(
         "C-05": ("Quarantine invalid numeric values; correct at source and do not silently round.", "high"),
         "C-07": ("Quarantine invalid required dates/times; do not infer ambiguous values.", "high"),
         "R-01": ("Quarantine missing/orphan required relationships; preserve valid farm-level NULL expenses.", "critical"),
+        "C-11": ("Quarantine unsupported market-price units or malformed source evidence; do not convert or infer units.", "high"),
     }
     for table, values in profiles.items():
         denominator = int(values.get("rows_read", 0))
@@ -219,6 +243,38 @@ def write_outputs(
                 "metric": "rule_count", "count": str(count), "details": rule,
                 "sample_values": "[]", "affected_percent": "", "planned_treatment": "", "severity": "info",
             })
+    financial = metadata.get("financial_estimate", {})
+    indicators = financial.get("quality_indicators", []) if isinstance(financial, dict) else []
+    if isinstance(indicators, str):
+        indicators = [value for value in indicators.split(";") if value]
+    if not isinstance(indicators, list):
+        indicators = []
+    for field in (
+        "price_classification", "price_eligibility_reason", "price_cache_status",
+        "farm_location_match_status", "price_selection_reason",
+    ):
+        categories = Counter(row.get(field, "") for row in transformed.get("market_price_reports", []))
+        for category, count in sorted(categories.items()):
+            severity = "high" if category in {"unknown", "mixed"} or (
+                field in {"price_eligibility_reason", "price_selection_reason"}
+                and category.startswith(("report_", "excluded_"))
+            ) else "review"
+            quality_rows.append({
+                "table_name": "market_price_reports", "column": field,
+                "issue_type": "market_price_classification" if field == "price_classification" else "market_price_eligibility",
+                "rule_id": "B-08", "metric": f"{field}:{category}", "count": str(count),
+                "details": category, "sample_values": "[]", "affected_percent": "",
+                "planned_treatment": "Use the latest valid location-matched reported price; expired cache entries may support provisional estimates and remain unapproved.",
+                "severity": severity,
+            })
+    for indicator in indicators:
+        quality_rows.append({
+            "table_name": "estimated_profit", "column": "", "issue_type": "financial_estimate_quality",
+            "rule_id": "B-08", "metric": "financial_estimate_quality", "count": "1",
+            "details": str(indicator), "sample_values": "[]", "affected_percent": "",
+            "planned_treatment": "Keep the estimate unapproved until the missing evidence is supplied.",
+            "severity": "high",
+        })
     write_csv(folder / "data_quality_report.csv", quality_rows,
               ["table_name", "column", "issue_type", "rule_id", "metric", "count", "details", "sample_values", "affected_percent", "planned_treatment", "severity"])
     write_json(folder / "transformation_metadata.json", metadata)

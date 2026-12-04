@@ -14,6 +14,7 @@ The extraction covers the following operational data:
 -   Feed records
 -   Vaccination records
 -   Expense records
+-   Market-price report records
 
 
 ## 1. Data Source and Extraction Specification
@@ -47,14 +48,15 @@ The incremental watermark is the `created_at` timestamp available in each extrac
 - `feed_records.created_at`
 - `vaccination_records.created_at`
 - `expenses.created_at`
+- `market_price_reports.created_at`
 
-For each table, the extraction window is:
+The extractor loads one successful-run watermark and applies the same extraction window to every included table:
 
 ```text
 last_successful_extraction_timestamp < created_at <= current_extraction_timestamp
 ```
 
-The `last_successful_extraction_timestamp` is read from the previous successful pipeline run. The `current_extraction_timestamp` is captured when the extraction starts and remains fixed for that run. A record is extracted when its `created_at` falls inside this window. The upper-bound timestamp is included so records created during the run are not skipped, while the previous lower bound is excluded to prevent duplicate extraction.
+The single `last_successful_extraction_timestamp` is read from the previous approved pipeline run. The `current_extraction_timestamp` is captured when extraction starts and remains fixed for that run. The same `window_start` and `window_end` are applied to all five tables; the watermark is advanced only after the complete extraction is approved. The upper bound is included and the previous lower bound is excluded.
 
 If a table does not contain a usable `created_at` value, the extraction must flag the limitation and use the table's documented date field only if the team explicitly approves that mapping. Records with missing timestamps are reported as extraction exceptions rather than silently omitted.
 
@@ -62,9 +64,9 @@ If a table does not contain a usable `created_at` value, the extraction must fla
 
 1. The Python extraction entry point is run manually or invoked by the configured Node.js Cron scheduler; the schedule process itself must be started by the deployment host.
 2. The Python script records the run start time as the current extraction timestamp.
-3. It reads the previous successful extraction timestamp for each source table.
+3. It reads the shared previous successful extraction timestamp once for the pipeline run.
 4. It connects to the PrepAPig operational database and queries each included table using the incremental window.
-5. It extracts the related `pig_batches`, `feed_records`, `vaccination_records`, and `expenses` records while preserving primary and foreign keys.
+5. It extracts `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, and `market_price_reports`, preserving identifiers and applicable foreign keys.
 6. It validates source accessibility, required tables, required columns, identifiers, and extracted record counts.
 7. It records the extraction metadata and validation results.
 8. Only after a successful extraction and validation does it save the new watermark for the next run and hand the extracted dataset to the Transformation stage.
@@ -75,7 +77,7 @@ The extraction stage does not perform business transformations or data cleaning 
 
 - **Scheduler/orchestrator:** Optional Node.js Cron process in `scheduler.js`; run time and IANA timezone are required configuration values, and the process is started explicitly by its host.
 - **Extraction script:** Python ETL script
-- **Extraction technology:** Python database connection and SQL queries against the PrepAPig operational database
+- **Extraction technology:** Python requests to the Supabase REST API for the PrepAPig operational database
 - **Source system:** PrepAPig operational database
 - **Output handover:** Validated extracted dataset plus run metadata, validation results, and the extraction window
 
@@ -86,17 +88,16 @@ The repository supports a daily schedule through its optional Node.js Cron entry
 
 ### 1.4. Extraction Scope
 
-The extraction includes only the four farming-related source tables required by the PrepAPig pipeline.
+The extraction includes the five source tables configured by the PrepAPig pipeline.
 
-Source Table Scope Purpose
+| Source table | Scope | Purpose |
+|---|---|---|
+| `pig_batches` | Pig batch records | Provides the main batch information used to relate other farming records. |
+| `feed_records` | Feed records | Provides feed consumption information associated with pig batches. |
+| `vaccination_records` | Vaccination records | Provides vaccination history and scheduling information associated with pig batches. |
+| `expenses` | Expense records | Provides batch-specific or farm-level expense information. |
+| `market_price_reports` | Market-price reports | Provides source price-report evidence used by Transformation's estimate calculations. |
 
-`pig_batches` Pig batch records Provides the main batch information used to relate other farming records.
-
-`feed_records` Feed records Provides feed consumption information associated with pig batches.
-
-`vaccination_records` Vaccination records Provides vaccination history and scheduling information associated with pig batches.
-
-`expenses_Expense` records Provides expense information associated with pig batches. Excluded Data
 The following are outside the extraction scope:
 
 User authentication credentials
@@ -221,21 +222,21 @@ pig_batches (1)
 
 The extraction validation process verifies that data retrieved from the Supabase project **PrepAPig Farm Management System** is complete, accessible, and structurally valid before it is handed over to the Transformation Stage.
 
-Validation is performed after the Python extraction script retrieves records from the `pig_batches`, `feed_records`, `vaccination_records`, and `expenses` tables through the Supabase REST API.
+Validation is performed after the Python extraction script retrieves records from `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, and `market_price_reports` through the Supabase REST API.
 
 ### 3.1 Extraction Validation Checks
 
 | Check Name                       | Target                                                              | Purpose                                                                                        | Validation Criteria                                                                                                                                                                   |
 | -------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Source Connection Check**      | Supabase REST API                                                   | Verify that the Python extraction script can access the Supabase source.                       | **PASS:** API returns a successful HTTP response. **FAIL:** Connection error, timeout, authentication failure, or unsuccessful HTTP response prevents extraction.                     |
-| **Required Table Check**         | `pig_batches`, `feed_records`, `vaccination_records`, `expenses`    | Verify that all required source tables can be accessed.                                        | **PASS:** All four required tables can be queried successfully. **FAIL:** One or more required tables cannot be accessed.                                                             |
-| **Required Column Check**        | Extracted records from all four tables                              | Verify that fields required by the pipeline are present in the extracted dataset.              | **PASS:** All required columns documented for the table are present. **FAIL:** One or more required columns are missing.                                                              |
-| **Primary Key Presence Check**   | `id` column of all four tables                                      | Ensure every extracted record has its required unique identifier.                              | **PASS:** No extracted record has a NULL or missing `id`. **FAIL:** One or more extracted records have a missing or NULL `id`.                                                        |
-| **Primary Key Uniqueness Check** | `id` column of all four tables                                      | Detect duplicate identifiers within the extracted records.                                     | **PASS:** Number of unique `id` values equals the number of extracted records. **FAIL:** Duplicate `id` values are detected.                                                          |
+| **Required Table Check**         | `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, `market_price_reports` | Verify that all required source tables can be accessed. | **PASS:** All five required tables can be queried successfully. **FAIL:** One or more required tables cannot be accessed. |
+| **Required Column Check**        | Extracted records from all five tables                              | Verify that fields required by the pipeline are present in the extracted dataset.              | **PASS:** All required columns documented for each table are present. **FAIL:** One or more required columns are missing. |
+| **Primary Key Presence Check**   | `id` column of all five tables                                      | Ensure every extracted record has its required unique identifier.                              | **PASS:** No extracted record has a NULL or missing `id`. **FAIL:** One or more extracted records have a missing or NULL `id`. |
+| **Primary Key Uniqueness Check** | `id` column of all five tables                                      | Detect duplicate identifiers within the extracted records.                                     | **PASS:** Number of unique `id` values equals the number of extracted records. **FAIL:** Duplicate `id` values are detected. |
 | **Batch Code Uniqueness Check**  | `pig_batches.batch_code`                                            | Verify the documented UNIQUE constraint of pig batch codes.                                    | **PASS:** Every extracted `batch_code` is unique. **FAIL:** Duplicate batch codes are detected.                                                                                       |
 | **Foreign Key Relationship Check** | `batch_id` in child tables | Ensure required relationships are present and every non-NULL foreign key references a valid batch. | **PASS:** Feed/vaccination `batch_id` values are present; non-NULL expense `batch_id` values are valid; NULL expense values are classified as farm-level information. **FAIL:** A required value is missing or a non-NULL reference is orphaned. |
-| **Extraction Window Check**      | `created_at`                                                        | Verify that incremental extraction returns records belonging to the defined extraction window. | **PASS:** Every extracted record satisfies `previous_successful_extraction < created_at <= current_extraction_time`. **FAIL:** A returned record falls outside the extraction window. |
-| **Record Count Check**           | Supabase API result and generated CSV                               | Verify that all records retrieved during the extraction are written to the extraction output.  | **PASS:** Number of successfully extracted API records equals the number of data rows written to the CSV. **FAIL:** Counts do not match.                                              |
+| **Extraction Window Check**      | `created_at` for all five tables                                     | Verify that incremental extraction returns records belonging to the shared run window. | **PASS:** Every extracted record satisfies `window_start < created_at <= window_end` (with no lower bound on a full extraction). **FAIL:** A returned record falls outside the extraction window. |
+| **Record Count Check**           | Supabase API result and generated CSV for all five tables           | Verify that all records retrieved during extraction are written to the corresponding CSV. | **PASS:** API records, extracted records, and CSV rows match for each table. **FAIL:** Counts do not match. |
 | **Extraction Error Check**       | Python extraction process                                           | Detect errors or interruptions during extraction.                                              | **PASS:** Extraction completes without a critical error. **FAIL:** API, network, authentication, script, or file-writing error prevents successful extraction.                        |
 
 ### 3.2 Required Column Validation
@@ -262,6 +263,7 @@ The following fields are expected from each source table based on the documented
 - `quantity_kg`
 - `feeding_date`
 - `feeding_time`
+- `notes`
 - `created_at`
 
 #### `vaccination_records`
@@ -286,6 +288,26 @@ The following fields are expected from each source table based on the documented
 - `expense_date`
 - `description`
 - `created_at`
+
+#### `market_price_reports`
+
+- `id`
+- `location`
+- `price_min`
+- `price_max`
+- `price_unit`
+- `reported_date`
+- `reported_location`
+- `summary`
+- `confidence`
+- `sources`
+- `checked_at`
+- `expires_at`
+- `status`
+- `error_message`
+- `created_at`
+
+The extraction validator requires non-blank `location`, `summary`, `checked_at`, `expires_at`, `status`, and `created_at` values for market-price reports. `price_min`, `price_max`, and `reported_date` may be blank when the report contains no price result.
 
 ### 3.3 Incremental Extraction Window Validation
 
@@ -316,7 +338,7 @@ For the initial pipeline execution, when no previous successful extraction times
 
 ### 3.4 Record Count Validation
 
-For every table, the extraction script records:
+For each of the five tables, the extraction script records:
 
 - Number of records returned by the Supabase REST API.
 - Number of records successfully extracted.
@@ -382,7 +404,7 @@ The extraction process produces one metadata and log record for every scheduled 
 
 1. In the current repository, an operator invokes the Python extraction entry point on demand; it creates a unique `pipeline_run_id`. A future scheduler may trigger that same entry point after the scheduler, daily time, and timezone are approved and configured.
 2. The script records `extraction_start` and uses it as the fixed `window_end` for the current extraction run.
-3. For each Supabase table, the script reads the previous successful watermark into `window_start` and extracts records where `created_at` satisfies:
+3. The script reads the shared previous successful watermark once into `window_start` and applies it, together with the fixed `window_end`, to every source table. It extracts records where `created_at` satisfies:
 
    ```text
    window_start < created_at <= window_end
@@ -411,7 +433,8 @@ pipeline_run_id
     ├── pig_batches log
     ├── feed_records log
     ├── vaccination_records log
-    └── expenses log
+    ├── expenses log
+    └── market_price_reports log
 ```
 
 This structure keeps the logs connected to the incremental extraction method and provides a complete handover package: the extracted data, the extraction window, record counts, validation results, status, and any errors.
@@ -518,12 +541,13 @@ The extracted data must maintain a consistent structure so that the CSV outputs 
 
 ### 6.1 Required Schema
 
-The extraction process is expected to retrieve the following four tables from the Supabase `it332-capstone-PrePApig` project:
+The extraction process retrieves the following five tables from the Supabase `it332-capstone-PrePApig` project:
 
 1. `pig_batches`
 2. `feed_records`
 3. `vaccination_records`
 4. `expenses`
+5. `market_price_reports`
 
 #### Table: `pig_batches`
 
@@ -549,6 +573,7 @@ The extraction process is expected to retrieve the following four tables from th
 | `quantity_kg` | DECIMAL(10,2) | NOT NULL |
 | `feeding_date` | DATE | NOT NULL |
 | `feeding_time` | VARCHAR(20) | — |
+| `notes` | TEXT | — |
 | `created_at` | TIMESTAMP | DEFAULT NOW() |
 
 #### Table: `vaccination_records`
@@ -578,6 +603,28 @@ The extraction process is expected to retrieve the following four tables from th
 | `description` | TEXT | — |
 | `created_at` | TIMESTAMP | DEFAULT NOW() |
 
+#### Table: `market_price_reports`
+
+| Column | Data Type | Requirement / Constraint |
+|---|---|---|
+| `id` | Source-defined | Required identifier |
+| `location` | Source-defined | Required, non-blank |
+| `price_min` | Source-defined | Optional; may be blank when no price result is available |
+| `price_max` | Source-defined | Optional; may be blank when no price result is available |
+| `price_unit` | Source-defined | Preserved as returned |
+| `reported_date` | Source-defined | Optional |
+| `reported_location` | Source-defined | Preserved as returned |
+| `summary` | Source-defined | Required, non-blank |
+| `confidence` | Source-defined | Preserved as returned |
+| `sources` | Source-defined | Preserved as returned |
+| `checked_at` | Source-defined | Required, non-blank |
+| `expires_at` | Source-defined | Required, non-blank |
+| `status` | Source-defined | Required, non-blank |
+| `error_message` | Source-defined | Preserved as returned |
+| `created_at` | Source-defined | Required, non-blank |
+
+The extraction contract enforces field names and the required/non-blank checks shown above; the database types are defined by the live Supabase schema and are not inferred by the extractor.
+
 ### Required Identifiers and Relationships
 
 The extraction must preserve the following identifiers:
@@ -586,6 +633,7 @@ The extraction must preserve the following identifiers:
 - `feed_records.id` — Primary Key
 - `vaccination_records.id` — Primary Key
 - `expenses.id` — Primary Key
+- `market_price_reports.id` — Primary Key
 - `feed_records.batch_id` → `pig_batches.id`
 - `vaccination_records.batch_id` → `pig_batches.id`
 - `expenses.batch_id` → `pig_batches.id` when `batch_id` is non-NULL; NULL denotes a farm-level expense.
@@ -626,7 +674,7 @@ created_at
 
 The PrepAPig data pipeline establishes acceptance and handover rules to determine whether data extracted from the Supabase project `it332-capstone-PrePApig` is suitable for the Transformation Stage.
 
-These rules apply to the `pig_batches`, `feed_records`, `vaccination_records`, and `expenses` tables.
+These rules apply to the `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, and `market_price_reports` tables.
 
 The extraction process uses the validation results defined in Section 3 and the extraction metadata recorded in Section 4 to determine whether the extracted datasets should be automatically approved, held for manual review, or rejected.
 
@@ -634,7 +682,7 @@ The extraction process uses the validation results defined in Section 3 and the 
 
 | Validation Condition | Acceptance Criteria | Pipeline Action | Decision Type | Responsible Role |
 |---|---|---|---|---|
-| All critical validation checks pass | All four tables return PASS with no critical errors. | APPROVED — Proceed to Transformation Stage. | Automatic | Python extraction script |
+| All critical validation checks pass | All five tables return PASS with no critical errors. | APPROVED — Proceed to Transformation Stage. | Automatic | Python extraction script |
 | Non-critical validation warning | No critical failures, but an unexpected condition requires investigation. | MANUAL REVIEW — Hold extracted data for verification. | Manual | Data Engineer |
 | Source connection failure | Supabase REST API cannot be accessed. | REJECTED — Stop extraction and retry after resolving the issue. | Automatic | Python extraction script |
 | Required table or column missing | Expected source schema is incomplete. | REJECTED — Stop extraction and investigate schema changes. | Automatic | Python extraction script |
@@ -649,7 +697,7 @@ The extracted datasets are automatically approved when:
 
 | No. | Automatic Approval Condition |
 |---|---|
-| 1 | All four required Supabase tables are successfully accessed. |
+| 1 | All five required Supabase tables are successfully accessed. |
 | 2 | All required columns and identifiers are present. |
 | 3 | Primary keys are unique within their respective datasets. |
 | 4 | Extracted records fall within the defined incremental extraction window. |
@@ -700,6 +748,7 @@ Once the extraction is approved, the following outputs are prepared for the Tran
 | Feed Records | `feed_records.csv` | Provides extracted feed consumption records. |
 | Vaccination Records | `vaccination_records.csv` | Provides extracted vaccination records. |
 | Expense Records | `expenses.csv` | Provides extracted farm expense records. |
+| Market Price Reports | `market_price_reports.csv` | Provides source price-report records for Transformation estimates. |
 | Extraction Metadata | `pipeline/data/extraction/audit/<pipeline_run_id>.json` | Provides structured extraction timestamps, record counts, status, validation results, and extraction windows. |
 | Extraction Run Log | `pipeline/data/extraction/extraction.log` | Provides the appended human-readable run summaries and errors. |
 | Validation Results | Recorded validation results | Confirms whether extraction requirements were satisfied. |
@@ -715,6 +764,7 @@ The CSV files contain raw extracted data. Data cleaning, standardization, aggreg
 | `feed_records` | PASS |
 | `vaccination_records` | PASS |
 | `expenses` | PASS |
+| `market_price_reports` | PASS |
 | **_Overall Extraction_** | **_APPROVED_** |
 
 > **This is an illustrative validation summary, not an actual execution result.**

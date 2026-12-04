@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import sys
 import time
 import uuid
@@ -76,6 +77,23 @@ TABLES = {
         "amount",
         "expense_date",
         "description",
+        "created_at",
+    ],
+    "market_price_reports": [
+        "id",
+        "location",
+        "price_min",
+        "price_max",
+        "price_unit",
+        "reported_date",
+        "reported_location",
+        "summary",
+        "confidence",
+        "sources",
+        "checked_at",
+        "expires_at",
+        "status",
+        "error_message",
         "created_at",
     ],
 }
@@ -140,7 +158,9 @@ class MarkdownRunLog:
                 ["handover_decision", metadata["handover_decision"]],
                 ["window_start", metadata["window_start"]],
                 ["window_end", metadata["window_end"]],
-                ["raw_output", raw_output_dir],
+                ["raw_output", raw_output_dir if metadata["handover_decision"] != "REJECTED" else None],
+                ["quarantine_output", metadata.get("quarantine_output")],
+                ["quarantine_record_count", metadata.get("quarantine_record_count")],
                 ["error_message", metadata["error_message"]],
             ],
         )
@@ -404,7 +424,15 @@ def write_csv(path: Path, records: list[dict[str, Any]], expected_columns: list[
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(records)
+        for record in records:
+            writer.writerow(
+                {
+                    key: json.dumps(value, ensure_ascii=False)
+                    if isinstance(value, (dict, list))
+                    else value
+                    for key, value in record.items()
+                }
+            )
 
 
 def load_watermark(path: Path) -> datetime | None:
@@ -428,15 +456,39 @@ def record_failure(
     started_at: datetime,
     mode: str,
     message: str,
+    table_results: dict[str, list[dict[str, Any]]],
 ) -> None:
-    """Write the failed run's complete record to the extraction log."""
+    """Retain retrieved rows for inspection, never as approved handover."""
+    metadata.update(extraction_status="FAILED", validation_result="FAIL", handover_decision="REJECTED")
+    retained_dir = None
+    if table_results:
+        quarantine = output_dir / "quarantine" / metadata["pipeline_run_id"]
+        try:
+            files = {}
+            for table, records in table_results.items():
+                path = quarantine / f"{table}.csv"
+                write_csv(path, records, TABLES[table])
+                files[table] = str(path.resolve())
+            metadata["quarantine_output"] = str(quarantine.resolve())
+            metadata["quarantine_files"] = files
+            metadata["quarantine_record_count"] = sum(map(len, table_results.values()))
+            metadata["quarantine_complete_retrieval"] = set(table_results) == set(TABLES)
+            retained_dir = quarantine
+            raw = output_dir / "raw" / metadata["pipeline_run_id"]
+            if raw.exists():
+                shutil.rmtree(raw)
+            logger.info("Retained %d retrieved records in quarantine: %s", metadata["quarantine_record_count"], quarantine)
+        except OSError as exc:
+            metadata["quarantine_error"] = str(exc)
+            logger.error("Could not fully retain failed extraction: %s", exc)
     metadata["error_message"] = message
+    metadata["output_files"] = {}
     metadata["extraction_end"] = iso_timestamp(utc_now())
     metadata["extraction_duration_seconds"] = round(
         (utc_now() - started_at).total_seconds(), 3
     )
     logger.error("Extraction failed: %s", message)
-    run_log.write_run(metadata, mode, None)
+    run_log.write_run(metadata, mode, retained_dir)
     write_audit_record(output_dir, metadata)
 
 
@@ -494,6 +546,32 @@ def apply_handover(
     metadata["validation"] = validation
     metadata.update(decision)
     return decision
+
+
+def log_validation_checks(metadata, table_results, *, completed=False):
+    """Report documented checks without changing validation or handover decisions."""
+    validation = metadata.get("validation") or {}
+    failures = validation.get("failures", [])
+    tables = validation.get("tables", {})
+    all_read = set(table_results) == set(TABLES)
+    def status(predicate):
+        return "PASS" if predicate else "FAIL"
+    def finding(*terms):
+        return any(any(term in message.lower() for term in terms) for message in failures)
+    checks = [
+        ("Source Connection Check", "PASS" if table_results else "NOT EVALUATED"),
+        ("Required Table Check", status(all_read)),
+        ("Required Column Check", status(all(t.get("required_columns_present") for t in tables.values())) if tables else "NOT EVALUATED"),
+        ("Primary Key Presence Check", status(all(t.get("ids_present") for t in tables.values())) if tables else "NOT EVALUATED"),
+        ("Primary Key Uniqueness Check", status(not finding("duplicate id values")) if tables else "NOT EVALUATED"),
+        ("Batch Code Uniqueness Check", status(not finding("duplicate batch_code")) if tables else "NOT EVALUATED"),
+        ("Foreign Key Relationship Check", status(not finding("missing batch_id", "batch_id does not reference")) if tables else "NOT EVALUATED"),
+        ("Extraction Window Check", status(not finding("created_at", "invalid timestamp", "unsupported timestamp")) if tables else "NOT EVALUATED"),
+        ("Record Count Check", status(not finding("record counts do not match")) if tables and all(t.get("csv_rows_written") is not None for t in tables.values()) else "NOT EVALUATED"),
+        ("Extraction Error Check", status(completed)),
+    ]
+    for index, (name, result) in enumerate(checks, 1):
+        logger.log(logging.ERROR if result == "FAIL" else logging.INFO, "V%d = Validation %d | %s | %s", index, index, name, result)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -672,17 +750,21 @@ def run(args: argparse.Namespace) -> int:
             metadata["extraction_status"],
             metadata["extraction_duration_seconds"],
         )
+        log_validation_checks(metadata, table_results, completed=True)
         run_log.write_run(metadata, mode, run_raw_dir)
         write_audit_record(output_dir, metadata)
         return 0
     except ExtractionError as exc:
-        record_failure(run_log, output_dir, metadata, started_at, mode, str(exc))
+        log_validation_checks(metadata, table_results)
+        record_failure(run_log, output_dir, metadata, started_at, mode, str(exc), table_results)
         return 1
     except OSError as exc:
-        record_failure(run_log, output_dir, metadata, started_at, mode, f"File-system error: {exc}")
+        log_validation_checks(metadata, table_results)
+        record_failure(run_log, output_dir, metadata, started_at, mode, f"File-system error: {exc}", table_results)
         return 1
     except Exception as exc:
-        record_failure(run_log, output_dir, metadata, started_at, mode, f"Unexpected error: {exc!r}")
+        log_validation_checks(metadata, table_results)
+        record_failure(run_log, output_dir, metadata, started_at, mode, f"Unexpected error: {exc!r}", table_results)
         return 1
 
 

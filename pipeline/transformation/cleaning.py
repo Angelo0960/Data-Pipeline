@@ -5,6 +5,7 @@ import csv
 import json
 import uuid
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -190,12 +191,27 @@ def clean_records(
                             raise RowValidationError("C-07", "created_at", "created_at timezone does not match extraction window")
                     if (start and created <= start) or (end and created > end):
                         raise RowValidationError("C-07", "created_at", "created_at is outside the extraction window")
-                if table != "pig_batches":
+                if table in {"feed_records", "vaccination_records", "expenses"}:
                     batch_id = clean.get("batch_id", "")
-                    if not batch_id and table != "expenses":
+                    if not batch_id and table in {"feed_records", "vaccination_records"}:
                         raise RowValidationError("R-01", "batch_id", "child record has no batch_id")
                     if batch_id and batch_id not in parent_ids:
-                        raise RowValidationError("R-01", "batch_id", "batch_id does not match an accepted pig_batches.id")
+                        raise RowValidationError("R-01", "batch_id", "batch_id does not reference an accepted pig_batches.id")
+                if table == "market_price_reports":
+                    price_min = clean.get("price_min", "")
+                    price_max = clean.get("price_max", "")
+                    if price_min and price_max and Decimal(price_min) > Decimal(price_max):
+                        raise RowValidationError("C-05", "price_min", "price_min must not exceed price_max")
+                    if clean.get("price_unit") != "PHP/KG":
+                        raise RowValidationError("C-11", "price_unit", "price_unit must be PHP/kg for price validation")
+                    sources = clean.get("sources", "")
+                    if sources:
+                        try:
+                            source_values = json.loads(sources)
+                        except json.JSONDecodeError as exc:
+                            raise RowValidationError("C-11", "sources", "sources must contain valid JSON") from exc
+                        if not isinstance(source_values, list):
+                            raise RowValidationError("C-11", "sources", "sources must be a JSON array")
                 accepted_rows.append(clean)
                 if clean != source:
                     counts["S-01-standardized"] += 1
