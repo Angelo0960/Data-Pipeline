@@ -2,15 +2,15 @@
 
 ## Objective
 
-The goal of Stage 2 is to transform the validated dataset handed over from the Extraction Stage into a cleaned, standardized, and business-ready dataset. The transformation process must be documented, traceable, and validated before Stage 2 is marked complete. PostgreSQL loading is a separate, implemented follow-on stage outside the BAT 405 midterm scope.
+The goal of Stage 2 is to transform the validated dataset handed over from the Extraction Stage into a cleaned, standardized, and business-ready dataset. The transformation process must be documented, traceable, and validated before Stage 2 is marked complete. PostgreSQL loading is a separate follow-on stage outside the BAT 405 midterm scope; end-to-end loading is currently blocked by missing repository files.
 
-This document describes the transformation process for the PrepAPig Batch Data Pipeline. The BAT 405 midterm deliverable covers **Stage 1: Extraction** and **Stage 2: Transformation** only. PostgreSQL loading and recurring scheduling are implemented as separate post-midterm stages; neither changes the midterm scope. The pipeline processes four farming-related datasets: `pig_batches`, `feed_records`, `vaccination_records`, and `expenses`. Authentication credentials, passwords, API keys, access tokens, and unrelated profile information are outside the transformation scope.
+This document describes the transformation process for the PrepAPig Batch Data Pipeline. The BAT 405 midterm deliverable covers **Stage 1: Extraction** and **Stage 2: Transformation** only. PostgreSQL loading and recurring scheduling are separate post-midterm stages; loader code exists but end-to-end loading remains blocked as described below. Neither changes the midterm scope. The pipeline processes five datasets: `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, and `market_price_reports`. Authentication credentials, passwords, API keys, access tokens, and unrelated profile information are outside the transformation scope.
 
 ## Repository implementation status
 
 The current code implements an on-demand handover-to-transformation flow. It accepts only an approved handover, reads the supplied CSV files without re-querying the source, writes run-scoped outputs under `pipeline/data/transformed/<pipeline_run_id>/` by default, and records quality and audit information. A NULL `expenses.batch_id` is retained as farm-level data and reported separately in `farm_expense_summary.csv`.
 
-PostgreSQL loading is implemented as an optional destination stage. `pipeline.load` writes only approved run-scoped output into the separate `prepapig_etl` schema, requires `PIPELINE_DATABASE_URL`, and requires the migration to be applied explicitly. The optional Node.js Cron scheduler in `scheduler.js` runs Extraction → Transformation → Load when explicitly started with `PREPAPIG_DAILY_TIME` and `PREPAPIG_TIMEZONE`. See [`docs/loading.md`](../loading.md) and [`docs/scheduling.md`](../scheduling.md) for their contracts; neither is part of the BAT 405 midterm scope.
+The PostgreSQL loader source is present at `pipeline/transformation/load.py` and is intended to write only approved run-scoped output into the separate `prepapig_etl` schema, using `PIPELINE_DATABASE_URL`. End-to-end loading is currently blocked: the orchestrator invokes the missing `pipeline.load` module, and the migration expected at `pipeline/migrations/001_pipeline_load.sql` is absent. Do not treat the optional scheduled load as runnable until the entry point and migration are supplied or corrected. The optional Node.js Cron scheduler in `scheduler.js` runs Extraction → Transformation → Load when explicitly started with `PREPAPIG_DAILY_TIME` and `PREPAPIG_TIMEZONE`. See [`docs/loading/loading.md`](../loading/loading.md) and [`docs/scheduling.md`](../scheduling.md) for their contracts; neither is part of the BAT 405 midterm scope.
 
 
 ---
@@ -26,7 +26,7 @@ Stage 2 receives the validated output from Extraction Stage. It must use the han
 | Pipeline | PrepAPig Batch Data Pipeline |
 | Input handover | Approved Extraction Stage extracted dataset, extraction metadata, and validation results |
 | Input format | CSV files |
-| Input files | `pig_batches.csv`, `feed_records.csv`, `vaccination_records.csv`, and `expenses.csv` |
+| Input files | `pig_batches.csv`, `feed_records.csv`, `vaccination_records.csv`, `expenses.csv`, and `market_price_reports.csv` |
 | Extraction log | `pipeline/data/extraction/extraction.log` |
 | Extraction audit metadata | `pipeline/data/extraction/audit/<pipeline_run_id>.json` |
 | Metadata received | Pipeline run ID, table name, extraction timestamps, extraction status, record counts, extraction window, validation result, error message, and extraction duration, where recorded |
@@ -50,13 +50,13 @@ The Stage 2 process records the received extraction run ID and window in its tra
 | Transformation technology | Pure Python, consistent with the documented pipeline architecture |
 | Scheduler | Optional Node.js Cron process; the daily clock time and IANA timezone are required configuration values and no schedule is hard-coded |
 | Frequency | Daily when the Node.js scheduler is running with approved `PREPAPIG_DAILY_TIME` and `PREPAPIG_TIMEZONE` settings; otherwise on demand |
-| Batch size | All records in the four approved CSV files for the received extraction run and its recorded extraction window |
+| Batch size | All records in the five approved CSV files for the received extraction run and its recorded extraction window |
 | Processing mode | Batch transformation |
 | Failed batch handling | Log the failure, keep the input handover unchanged, and rerun the same extraction run after resolving the issue |
 | Idempotency | The transformation should be designed to be idempotent: rerunning the same input run must not create duplicate transformed records. Use stable source IDs and replace or upsert the output for the same run rather than blindly appending duplicates. |
 | Watermark handling | Stage 2 must not change the Extraction Stage extraction watermark. Extraction Stage updates that watermark only after its own successful extraction and handover. Stage 2 records its own success or failure independently. |
 
-A batch should begin only after the input files and metadata are present and the Extraction Stage extraction is marked `APPROVED`. Before transforming, Stage 2 checks that all four expected files can be read, their expected columns are present, and their record counts agree with the handover metadata where those counts are available.
+A batch should begin only after the input files and metadata are present and the Extraction Stage extraction is marked `APPROVED`. Before transforming, Stage 2 checks that all five expected files can be read, their expected columns are present, and their record counts agree with the handover metadata where those counts are available.
 
 ### 1.3 Transformation Scope
 
@@ -66,14 +66,15 @@ A batch should begin only after the input files and metadata are present and the
 | `feed_records.csv` | `id`, `batch_id`, `feed_type`, `quantity_kg`, `feeding_date`, `feeding_time`, `created_at` | Total feed quantity by batch for the processed batch window; calculate only after validating units and relationships | Clean feed records and batch-level feed summaries |
 | `vaccination_records.csv` | `id`, `batch_id`, `vaccine_name`, `vaccination_date`, `next_due_date`, `administered_by`, `dosage`, `notes`, `status`, `created_at` | Optional due-status indicator based on `next_due_date` and the processing date, if approved as a business rule | Standardized vaccination history and schedule data |
 | `expenses.csv` | `id`, optional `batch_id`, `expense_type`, `amount`, `expense_date`, `description`, `created_at` | Batch-linked totals by batch; NULL-`batch_id` farm costs summarized separately by expense type | Clean expense details, `expense_summary.csv`, and `farm_expense_summary.csv` |
-| All four files | Key fields, nulls, duplicates, whitespace, date and numeric formats, valid values, and foreign-key relationships | Record counts and rejected-record counts for audit | Validated transformed datasets and a transformation report |
+| `market_price_reports.csv` | `id`, locations, `price_min`, `price_max`, `price_unit`, `reported_date`, summary, source evidence, status, checked/expiry timestamps, and `created_at` | Classify reports from their summary; select the latest unexpired valid liveweight hog report; calculate bounded batch/farm revenue estimates from the reported price range | Standardized `market_price_reports_transformed.csv` plus traceable revenue and profit estimates |
+| All five files | Key fields, nulls, duplicates, whitespace, date and numeric formats, valid values, and foreign-key relationships | Record counts and rejected-record counts for audit | Validated transformed datasets and a transformation report |
 
 The original identifiers (`id`, `batch_code`, and `batch_id`) must be preserved to maintain traceability and the relationships between pig batches and their related feed, vaccination, and expense records.
 
 ### 1.4 Dependencies and Assumptions
 
-1. The Transformation Stage receives the four CSV files from an **approved** Extraction Stage handover; it does not query Supabase or re-extract source records.
-2. `pig_batches` is processed first because it is the parent dataset for the other three tables.
+1. The Transformation Stage receives the five CSV files from an **approved** Extraction Stage handover; it does not query Supabase or re-extract source records.
+2. `pig_batches` is processed first because it is the parent dataset for the feed, vaccination, and expense tables; market-price reports are independently validated.
 3. `feed_records`, `vaccination_records`, and `expenses` are processed after the parent batch data is checked.
 4. `feed_records` and `vaccination_records` must reference an existing `pig_batches.id` through `batch_id`. An expense with a non-NULL `batch_id` must also reference an existing batch; a NULL `expenses.batch_id` is valid farm-level data, remains NULL in the detail output, and is summarized separately by `expense_type`.
 5. The source schema and field names follow the Extraction Stage data contract. Unexpected missing columns or incompatible data types cause the batch to fail or be held for review.
@@ -237,7 +238,7 @@ Stage 2 validates the transformed output before marking the run ready for its do
 | Validation check | Severity | Acceptance criteria | Action if failed |
 |---|---|---|---|
 | Input handover status | Critical | Extraction Stage handover is `APPROVED` | Stop processing and request an approved handover |
-| Input files and schema | Critical | All four CSV files and required metadata are readable and contain the documented columns | Fail the run; do not publish partial output |
+| Input files and schema | Critical | All five CSV files and required metadata are readable and contain the documented columns | Fail the run; do not publish partial output |
 | Primary-key uniqueness | Critical | Accepted output contains no missing or duplicate IDs | Quarantine invalid rows; conflicting ID groups are all quarantined |
 | Business identifier uniqueness | Critical | `batch_code` is present and unique after trimming | Quarantine blank codes and all colliding batch rows |
 | Numeric validation | High | Accepted numeric fields are finite, in range, and use approved precision | Quarantine invalid values and record the rule/reason |
@@ -345,7 +346,7 @@ Before handover, confirm that the output schema is documented, all required vali
 
 ### 3.1 Purpose
 
-Data cleaning removes or isolates invalid, incomplete, duplicated, or inconsistent records before they are used for business calculations and reporting. The four datasets covered by this stage are `pig_batches`, `feed_records`, `vaccination_records`, and `expenses`.
+Data cleaning removes or isolates invalid, incomplete, duplicated, or inconsistent records before they are used for business calculations and reporting. The five datasets covered by this stage are `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, and `market_price_reports`.
 
 Cleaning is performed only on the approved CSV handover received from the Extraction Stage. The original source identifiers are preserved. No record is silently deleted: every rejected or quarantined record is counted and recorded in the data-quality report and transformation log.
 
@@ -355,16 +356,16 @@ A **quarantined record** is excluded from the business-ready output until it has
 
 | Rule ID and name | Target | Condition | Action | Justification |
 |---|---|---|---|---|
-| **C-01 — Missing Primary Key** | `id` in all four tables | The primary key is null, blank, or cannot be interpreted as a valid UUID. | Quarantine the affected record. Do not generate a replacement ID. | The source ID is needed to identify and trace each record reliably. |
-| **C-02 — Duplicate Primary Key** | `id` in all four tables | The same ID occurs more than once in a table. | If all field values match, retain the first copy and count later copies as exact duplicates removed. If values differ, quarantine every row in the conflicting ID group with its source row, ID, rule, reason, and run ID; do not retain an arbitrary “first” row. | Prevents conflicting facts from being accepted based on file order. |
+| **C-01 — Missing Primary Key** | `id` in all five tables | The primary key is null, blank, or cannot be interpreted as a valid UUID. | Quarantine the affected record. Do not generate a replacement ID. | The source ID is needed to identify and trace each record reliably. |
+| **C-02 — Duplicate Primary Key** | `id` in all five tables | The same ID occurs more than once in a table. | If all field values match, retain the first copy and count later copies as exact duplicates removed. If values differ, quarantine every row in the conflicting ID group with its source row, ID, rule, reason, and run ID; do not retain an arbitrary “first” row. | Prevents conflicting facts from being accepted based on file order. |
 | **C-03 — Duplicate Batch Code** | `pig_batches.batch_code` | A batch code is blank after trimming, or two records have the same batch code after trimming. | Trim surrounding whitespace. Quarantine blank values and every row in a post-trim collision group; require manual review before any of those batches are accepted. | `batch_code` is a unique business identifier in the source schema. |
 | **C-04 — Missing Required Values** | Required columns: `pig_batches.batch_code`, `pig_batches.pig_count`, `feed_records.batch_id`, `feed_records.feed_type`, `feed_records.quantity_kg`, `feed_records.feeding_date`, `vaccination_records.batch_id`, `vaccination_records.vaccine_name`, `vaccination_records.vaccination_date`, `expenses.expense_type`, `expenses.amount`, and `expenses.expense_date` | A required value is null or blank. | Quarantine the affected record. A NULL `expenses.batch_id` is valid farm-level data, not a missing required value. | Avoids inventing batch, feed, vaccination, or expense information. |
 | **C-05 — Invalid Numeric Values** | `pig_batches.pig_count`, `pig_batches.start_weight`, `pig_batches.current_weight`, `feed_records.quantity_kg`, `expenses.amount` | A value cannot be converted to its expected numeric type, is outside the basic permitted range, or has more precision than the approved output precision. | Require `pig_count` to be a non-negative whole number. Require weights and feed quantity to be non-negative decimals. Quarantine non-numeric or negative values. For `expenses.amount`, quarantine negative values unless the project team approves a documented refund or adjustment rule. Do not silently round excess precision. | Prevents invalid counts, weights, quantities, and expense values from distorting reports. |
-| **C-06 — Whitespace and Invalid Text** | Text fields in all four tables, including `batch_code`, `breed`, `status`, `feed_type`, `vaccine_name`, `administered_by`, `expense_type`, `notes`, and `description` | A text value contains leading or trailing whitespace or consists only of whitespace. | Trim leading and trailing whitespace. Treat whitespace-only required values as missing and quarantine the record under C-04. Preserve meaningful internal spaces and punctuation. | Prevents false mismatches while preserving the original meaning of names and descriptions. |
+| **C-06 — Whitespace and Invalid Text** | Text fields in all five tables, including `batch_code`, `breed`, `status`, `feed_type`, `vaccine_name`, `administered_by`, `expense_type`, `price_unit`, `summary`, `sources`, `notes`, and `description` | A text value contains leading or trailing whitespace or consists only of whitespace. | Trim leading and trailing whitespace. Treat whitespace-only required values as missing and quarantine the record under C-04. Preserve meaningful internal spaces and punctuation. | Prevents false mismatches while preserving the original meaning of names and descriptions. |
 | **C-07 — Invalid Date or Time** | `date_acquired`, `feeding_date`, `feeding_time`, `vaccination_date`, `next_due_date`, `expense_date`, and `created_at` | A date or time cannot be parsed unambiguously, or a required date is missing. | Quarantine records with invalid required dates or times. An invalid optional date such as `next_due_date` may remain null only if the source contract permits it; record the issue. Do not guess between ambiguous date formats. | Keeps time-based reports accurate and prevents incorrect scheduling information. |
 | **R-01 — Orphan Child Record** | Required `batch_id` in `feed_records` and `vaccination_records`; non-NULL `expenses.batch_id` | A required child `batch_id` is missing, or a supplied `batch_id` does not match an accepted `pig_batches.id`. | Quarantine the affected record and log the unmatched `batch_id`. Preserve a NULL expense `batch_id` as farm-level data. | Maintains valid parent-child relationships without discarding legitimate farm costs. |
 | **C-09 — Unclassified Category or Status** | `pig_batches.status`, `vaccination_records.status`, `breed`, `feed_type`, `vaccine_name`, and `expense_type` | The source value is not present in an approved reference list; no approved category vocabulary is currently configured. | Profile each observed value with count, sample, and affected percentage. Treat values as unclassified for review, not automatically “unexpected”; preserve them and do not map or quarantine solely for being unfamiliar until an approved reference list exists. | Prevents guessed category mappings and makes the missing reference-data decision explicit. |
-| **C-10 — Schema or Required-Column Failure** | All four input files | A file is unreadable, a required column is absent, or the received structure is incompatible with the documented schema. | Stop or hold the batch. Record the file and schema error. Do not silently drop columns or continue with partial input. | Ensures that the transformation uses the agreed Extraction Stage data contract. |
+| **C-10 — Schema or Required-Column Failure** | All five input files | A file is unreadable, a required column is absent, or the received structure is incompatible with the documented schema. | Stop or hold the batch. Record the file and schema error. Do not silently drop columns or continue with partial input. | Ensures that the transformation uses the agreed Extraction Stage data contract. |
 
 ### 3.3 Missing and Null Value Policy
 
@@ -408,7 +409,7 @@ If the counts do not reconcile, the batch must not be approved for loading.
 
 ### 4.1 Purpose
 
-Standardization makes values consistent across the four datasets while retaining the field names, identifiers, and meanings defined in the Lab 2 technical metadata. The output keeps the source table structure and uses the documented PostgreSQL-compatible data types.
+Standardization makes values consistent across the five datasets while retaining the field names, identifiers, and meanings defined in the Extraction Stage contract. The output keeps the source table structure and uses the documented PostgreSQL-compatible data types.
 
 ### 4.2 Data Type and Format Rules
 
@@ -419,7 +420,7 @@ Standardization makes values consistent across the four datasets while retaining
 | **S-03** | `pig_count` | `INTEGER` | Integer | Convert only valid whole-number values. Reject decimals that are not whole numbers, text values, and negative counts. |
 | **S-04** | `start_weight`, `current_weight` | `DECIMAL(10,2)` | Decimal with two fractional digits | Convert valid numeric strings to decimal. Reject non-numeric and negative values. Do not silently round excess precision. |
 | **S-05** | `quantity_kg` | `DECIMAL(10,2)` | Decimal with two fractional digits, in kilograms | Convert valid values to decimal. Reject non-numeric or negative quantities. Preserve the documented kilogram unit. |
-| **S-06** | `amount` | `DECIMAL(10,2)` | Decimal with two fractional digits | Convert valid numeric values to decimal. The source documentation does not specify a currency, so Stage 2 must not assign or convert a currency. Quarantine invalid values and negative values unless an approved adjustment rule exists. |
+| **S-06** | `amount` | `DECIMAL(10,2)` | Decimal with two fractional digits; configured as PHP | Convert valid numeric values to decimal without conversion. The source app's financial UI displays monetary amounts with `₱`; the ETL records this verified source-level currency configuration and evidence. Quarantine invalid values and negative values unless an approved adjustment rule exists. |
 | **S-07** | `date_acquired`, `feeding_date`, `vaccination_date`, `next_due_date`, `expense_date` | `DATE` | `YYYY-MM-DD` | Parse valid dates and write in ISO date format. Quarantine invalid required dates. Preserve null for optional dates when allowed. |
 | **S-08** | `created_at` | `TIMESTAMP` | Consistent ISO 8601 timestamp representation | Preserve the source string in output. For extraction-window comparisons, interpret timezone-naive timestamps as UTC, matching the Extraction validator; normalize offset-aware timestamps to UTC for comparison. |
 | **S-09** | `feeding_time` | `VARCHAR(20)` | 24-hour `HH:MM` or `HH:MM:SS` | Accept valid 24-hour ISO times and unambiguous 12-hour times with AM/PM, then standardize to 24-hour format. Preserve seconds when supplied; quarantine invalid values. |
@@ -446,7 +447,7 @@ The technical metadata documents default values of `Active` for `pig_batches.sta
 - `start_weight`, `current_weight`, `quantity_kg`, and `amount` use the documented `DECIMAL(10,2)` precision.
 - `pig_count` remains an integer.
 - Feed quantity remains measured in kilograms (`kg`).
-- The source documentation does not identify the currency for `expenses.amount`; the transformation stage preserves the numeric amount without assigning a currency symbol or performing currency conversion.
+- `expenses.amount` has no currency column. PrepAPig's financial UI renders monetary amounts with `₱`, so the transformation uses the explicit source-level `PHP` configuration in `pipeline/transformation/business_rules.py` without converting values. The CSV still cannot prove expense-period completeness.
 - Values with excess decimal precision must be reviewed or rejected according to the approved precision policy. They must not be silently rounded.
 
 ### 4.5 Conversion Failure Handling
@@ -539,7 +540,7 @@ The supplied Lab 2 technical metadata describes operational farming tables and t
 Therefore, Stage 2 will:
 
 - Preserve the source UUID primary keys and foreign keys.
-- Keep the four transformed detail datasets aligned with the documented source schema.
+- Keep the five transformed detail datasets aligned with the documented source schema.
 - Generate separate summary datasets only where required for reporting.
 - Avoid creating surrogate keys or applying SCD Type 1 or Type 2 without an approved downstream data-model design.
 
@@ -653,11 +654,11 @@ The transformed output preserves the source UUID identifiers and the parent-chil
 
 **Schema notes**
 
-- The four transformed detail datasets retain their source primary keys and foreign keys.
+- The five transformed detail datasets retain their source primary keys and foreign keys where defined.
 - `feed_summary` and `expense_summary` are separate aggregate outputs. They do not replace the detail records.
 - Summary calculations use accepted records only and are associated with the extraction run and window used to produce them.
 - `weight_change` and `vaccination_due_status` are derived fields. The vaccination due indicator is included only if the business rule and processing-date definition are approved.
-- The source documentation does not define sales quantity, selling price, or revenue fields. Therefore, this contract does not define revenue or profit outputs.
+- The source does not contain a sales quantity or a single selling price. Financial outputs therefore use the current-weight total and the latest eligible reported liveweight-hog price range, and are explicitly flagged as estimates requiring review when evidence is incomplete.
 - No dimensional warehouse model is specified; no fact tables, dimension tables, surrogate keys, or slowly changing dimensions are introduced.
 
 ## 6.2 Naming Convention
@@ -797,8 +798,8 @@ The Transformation Stage validates the cleaned, standardized, and transformed Pr
 
 | Check Name | Target | Purpose | Validation Criteria | Severity |
 |---|---|---|---|---|
-| Input Handover Check | Four input CSV files and extraction metadata | Confirm that Transformation receives an approved and complete handover | Extraction status is `APPROVED`; all four files and required metadata are present and readable | Critical |
-| Required Field Check | Required columns in all four datasets | Prevent incomplete records from entering the output | Required fields are not null or blank, based on the rules in Section 3 | Critical |
+| Input Handover Check | Five input CSV files and extraction metadata | Confirm that Transformation receives an approved and complete handover | Extraction status is `APPROVED`; all five files and required metadata are present and readable | Critical |
+| Required Field Check | Required columns in all five datasets | Prevent incomplete records from entering the output | Required fields are not null or blank, based on the rules in Section 3 | Critical |
 | Primary Key Uniqueness | `id` in `pig_batches`, `feed_records`, `vaccination_records`, and `expenses` | Prevent missing, duplicate, or conflicting record identifiers | Every accepted record has a valid UUID; no conflicting duplicate IDs remain | Critical |
 | Batch Code Uniqueness | `pig_batches.batch_code` | Prevent two pig batch records from using the same business identifier | Batch codes are not blank and are unique after trimming whitespace | Critical |
 | Data Type and Format Check | UUID, integer, decimal, date, time, and timestamp fields | Ensure that values follow the transformed data contract | Accepted values conform to the data types and formats defined in Section 4 and Section 6 | Critical |
@@ -957,6 +958,9 @@ The Transformation Stage provides the following items to the Loading Stage:
 | `expenses_transformed.csv` | Accepted expense records with valid batch relationships |
 | `expense_summary.csv` | Total batch-linked expenses by `batch_id` for the recorded window |
 | `farm_expense_summary.csv` | Total and record count of farm-level expenses by `expense_type` for the recorded window |
+| `market_price_reports_transformed.csv` | Accepted market reports with derived classifications and price-eligibility reasons |
+| `batch_revenue_summary.csv` | Per-active-batch weight basis, selected market-price evidence, revenue range, estimate status, and quality indicators |
+| `estimated_profit.csv` | Farm-level revenue/expense/profit/margin ranges, expense coverage, approval status, and quality indicators |
 | Data-quality report | Profiling results, validation outcomes, record counts, applied rules, and quarantine reasons |
 | Transformation log | Run identifiers, extraction window, timestamps, counts, status, output location, and errors |
 | Acceptance result | `APPROVED`, `MANUAL REVIEW`, or `REJECTED`, with the decision reason |
@@ -993,3 +997,33 @@ For each transformation run, review:
 - Output completeness and traceability to the Extraction Stage run.
 
 The Transformation Stage is complete only when its outputs have passed the required validation checks, the run has been logged, and the acceptance decision has been recorded. Loading and warehouse performance tuning are outside the scope of this stage.
+
+---
+
+## 12. Market Price, Revenue, and Profit Estimates
+
+This section supersedes earlier four-dataset statements and output lists. Transformation reads the five approved extraction CSVs and does not query or mutate Supabase.
+
+### 12.1 Market Price Report Contract and Validation
+
+The verified `market_price_reports.csv` source columns are `id`, `location`, `price_min`, `price_max`, `price_unit`, `reported_date`, `reported_location`, `summary`, `confidence`, `sources`, `checked_at`, `expires_at`, `status`, `error_message`, and `created_at`. The extraction validator requires `id`, `location`, `summary`, `checked_at`, `expires_at`, `status`, and `created_at`; price bounds and `reported_date` can be blank for a successful report with no result, but then cannot support an estimate. The source has no dedicated price-classification column. The transformation therefore preserves the source fields and derives `price_classification` from the report's own `summary`, retaining that summary as classification evidence. Search-result snippets alone are not used to classify a report.
+
+Market reports use the existing UUID, duplicate-ID, required-value, date/time, numeric precision, profiling, quarantine, and count-reconciliation mechanisms. Negative/non-finite prices, reversed ranges, unsupported price units, malformed dates/timestamps, malformed `sources` JSON, and invalid/conflicting identifiers are quarantined. A report with no price remains in the transformed detail output as unavailable; it is never assigned a substitute price. Retail pork, mixed, unknown, failed, and future-dated reports are not eligible for revenue calculations. `expires_at` is the market-price lookup cache TTL, not a quote-expiration date: PrepAPig's `marketPriceService.js` sets it to `checked_at + 6 hours`. The transformation records cache status separately and does not discard an otherwise valid historical quote solely because that cache entry expired; historical quotes can support explicitly provisional estimates.
+
+A price is eligible only when its summary explicitly identifies a liveweight/live-weight hog or pig price; its status is successful; both price bounds are valid and ordered; `price_unit` is PHP/kg; `reported_date` is not in the future; `checked_at` is not after the transformation time; its cache timestamps are valid; and `error_message` is blank. Select the eligible location-matched report with the latest `reported_date`, then latest `checked_at`. `PIPELINE_FARM_LOCATION` may override the source-level farm-market location in `financial_config.py`; the default is sourced from PrepAPig's `DEFAULT_LOCATION` (`Calaca City, Batangas, Philippines`). This is the application's configured market-query location, not a farm address carried by the batch CSV, so it is recorded with provenance and does not independently prove physical farm location. Do not use retail pork prices. Preserve the reported minimum and maximum as a range; do not invent a midpoint.
+
+The actual extraction's latest price-bearing local report is `d8aca4bf-0df3-4d9a-b88b-50d264a48f6c`: PHP 166.00/kg (min and max), reported 2026-06-01 for Calaca City, Batangas. Its `expires_at` is the cache TTL and does not invalidate the reported quote. Because the report date predates processing and the cache entry has expired, use it only for a provisional estimate and retain those flags in outputs; do not present it as a current price.
+
+### 12.2 Weight Basis and Revenue
+
+`pig_batches.csv` contains `pig_count`, `status`, and `current_weight`, but no weight-basis column. PrepAPig's current pig-sync logic derives an individual pig's weight by dividing `current_weight` by `pig_count`; this confirms `current_weight` is a total batch weight. Therefore, use accepted active batches (`status = Active`, positive `pig_count`) and use `current_weight` directly as `total_batch_weight_kg`; do not multiply it by `pig_count` again. Retain both the recorded weight and this basis in `batch_revenue_summary.csv`.
+
+For an eligible batch, calculate revenue bounds as `total_batch_weight_kg × price_min` and `total_batch_weight_kg × price_max`. Sum eligible batch bounds for farm revenue. A batch with no location-matched valid report or valid weight is marked unavailable; farm revenue is marked incomplete when any active batch is ineligible. Every estimate records the source report ID, report date and age, cache status, location configuration/source, unit, price bounds, and data-quality indicators. Historical reports, expired cache entries, or use of the app's default market-query location without a batch-level farm address make an estimate `PROVISIONAL`; provisional estimates cannot be approved.
+
+### 12.3 Expenses, Profit, and Approval
+
+Expenses with NULL/blank `batch_id` remain valid farm-level expenses. Sum every accepted expense once for the farm-level result and never allocate farm-level amounts to individual batches. The `expense_scope` output explicitly states `ALL_ACCEPTED_EXPENSES_IN_EXTRACTION_UNSCOPED`: there is no source reporting-period field, so all accepted expenses in this extraction are included, not asserted to cover a chosen period. PrepAPig's UI renders expense amounts with `₱`, so the transformation uses the documented source currency `PHP` and records that evidence; no currency conversion occurs. The four actual expense dates span 2026-05-10 through 2026-10-09. These are the minimum and maximum observed transaction dates, not proof that the expense ledger is complete for that interval. Report the observed bounds and keep expense coverage unverified. Batch CSVs have no location field; use the documented farm-market configuration rather than a nonexistent batch field, while flagging that the extraction does not independently record a farm address.
+
+When eligible revenue exists, calculate profit bounds as farm revenue bounds minus the accepted recorded expense total. Negative profit is retained. Calculate each margin as `profit / corresponding revenue × 100`; when revenue is zero, leave the margin blank rather than divide by zero. If required price/weight inputs are unavailable, leave the affected estimate blank. Incomplete or unverified results have `approval_status = NOT_APPROVED`. Financial approval is reported independently and does not by itself change the overall handover decision: the transformation marks the handover `MANUAL REVIEW` when rows are quarantined, and otherwise `APPROVED`.
+
+The transformation adds `market_price_reports_transformed.csv`, `batch_revenue_summary.csv`, and `estimated_profit.csv`, and records financial quality indicators in `data_quality_report.csv` and transformation metadata/log warnings. Existing detail files, feed/expense summaries, quarantine, profiling, and audit mechanisms remain in place.

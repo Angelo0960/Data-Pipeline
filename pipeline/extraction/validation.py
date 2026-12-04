@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -58,6 +59,34 @@ TABLES: dict[str, tuple[str, ...]] = {
         "description",
         "created_at",
     ),
+    "market_price_reports": (
+        "id",
+        "location",
+        "price_min",
+        "price_max",
+        "price_unit",
+        "reported_date",
+        "reported_location",
+        "summary",
+        "confidence",
+        "sources",
+        "checked_at",
+        "expires_at",
+        "status",
+        "error_message",
+        "created_at",
+    ),
+}
+
+REQUIRED_VALUES: dict[str, tuple[str, ...]] = {
+    "market_price_reports": (
+        "location",
+        "summary",
+        "checked_at",
+        "expires_at",
+        "status",
+        "created_at",
+    ),
 }
 
 
@@ -88,11 +117,22 @@ def _record_timestamp_error(table: str, index: int, message: str) -> str:
 
 
 def _unique_duplicates(values: list[Any]) -> list[Any]:
-    counts: dict[Any, int] = {}
+    counts: dict[str, int] = {}
     for value in values:
         if value:
-            counts[value] = counts.get(value, 0) + 1
+            key = str(value)
+            counts[key] = counts.get(key, 0) + 1
     return sorted(value for value, count in counts.items() if count > 1)
+
+
+def _is_valid_uuid(value: Any) -> bool:
+    if not value:
+        return False
+    try:
+        uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return True
 
 
 def _available_columns(
@@ -145,6 +185,18 @@ def validate_extraction(
         ids = [record.get("id") for record in records]
         missing_ids = sum(1 for value in ids if not value)
         duplicate_ids = _unique_duplicates(ids)
+        invalid_ids = [
+            f"{table}[{index}]: invalid id"
+            for index, value in enumerate(ids)
+            if value and not _is_valid_uuid(value)
+        ]
+        missing_required_values = [
+            f"{table}[{index}]: missing required value for {column}"
+            for index, record in enumerate(records)
+            for column in REQUIRED_VALUES.get(table, ())
+            if record.get(column) is None
+            or (isinstance(record.get(column), str) and not record[column].strip())
+        ]
         table_failures: list[str] = []
         table_warnings: list[str] = []
         table_information: list[str] = []
@@ -155,6 +207,8 @@ def validate_extraction(
             table_failures.append(f"{table}: {missing_ids} record(s) missing id")
         if duplicate_ids:
             table_failures.append(f"{table}: duplicate id values detected")
+        table_failures.extend(invalid_ids)
+        table_failures.extend(missing_required_values)
 
         for index, record in enumerate(records):
             created_at = record.get("created_at")
@@ -184,6 +238,8 @@ def validate_extraction(
             "missing_columns": missing_columns,
             "ids_present": missing_ids == 0,
             "duplicate_ids": duplicate_ids,
+            "invalid_ids": invalid_ids,
+            "missing_required_values": missing_required_values,
             "records_read": len(records),
             "records_extracted": len(records),
             "csv_rows_written": None,

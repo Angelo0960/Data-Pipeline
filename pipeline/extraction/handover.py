@@ -14,6 +14,7 @@ REQUIRED_TABLES = (
     "feed_records",
     "vaccination_records",
     "expenses",
+    "market_price_reports",
 )
 
 

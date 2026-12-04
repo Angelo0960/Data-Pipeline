@@ -19,29 +19,44 @@ SOURCE_COLUMNS: dict[str, tuple[str, ...]] = {
     "feed_records": ("id", "batch_id", "feed_type", "quantity_kg", "feeding_date", "feeding_time", "notes", "created_at"),
     "vaccination_records": ("id", "batch_id", "vaccine_name", "vaccination_date", "next_due_date", "administered_by", "dosage", "notes", "status", "created_at"),
     "expenses": ("id", "batch_id", "expense_type", "amount", "expense_date", "description", "created_at"),
+    "market_price_reports": (
+        "id", "location", "price_min", "price_max", "price_unit", "reported_date",
+        "reported_location", "summary", "confidence", "sources", "checked_at",
+        "expires_at", "status", "error_message", "created_at",
+    ),
 }
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "pig_batches": ("id", "batch_code", "pig_count", "created_at"),
     "feed_records": ("id", "batch_id", "feed_type", "quantity_kg", "feeding_date", "created_at"),
     "vaccination_records": ("id", "batch_id", "vaccine_name", "vaccination_date", "created_at"),
     "expenses": ("id", "expense_type", "amount", "expense_date", "created_at"),
+    "market_price_reports": ("id", "location", "checked_at", "expires_at", "status", "created_at"),
 }
 DECIMAL_FIELDS: dict[str, tuple[str, ...]] = {
     "pig_batches": ("start_weight", "current_weight"),
     "feed_records": ("quantity_kg",),
     "expenses": ("amount",),
+    "market_price_reports": ("price_min", "price_max"),
 }
 DATE_FIELDS: dict[str, tuple[str, ...]] = {
     "pig_batches": ("date_acquired",),
     "feed_records": ("feeding_date",),
     "vaccination_records": ("vaccination_date", "next_due_date"),
     "expenses": ("expense_date",),
+    "market_price_reports": ("reported_date",),
+}
+TIMESTAMP_FIELDS: dict[str, tuple[str, ...]] = {
+    "market_price_reports": ("checked_at", "expires_at"),
 }
 TEXT_FIELDS: dict[str, tuple[str, ...]] = {
     "pig_batches": ("batch_code", "breed", "status"),
     "feed_records": ("feed_type", "notes"),
     "vaccination_records": ("vaccine_name", "administered_by", "dosage", "notes", "status"),
     "expenses": ("expense_type", "description"),
+    "market_price_reports": (
+        "location", "price_unit", "reported_location", "summary", "confidence",
+        "sources", "status", "error_message",
+    ),
 }
 
 
@@ -97,6 +112,11 @@ def _timestamp(value: str, field: str) -> str:
         raise RowValidationError("C-07", field, f"{field} must be an ISO timestamp") from exc
 
 
+def _optional_timestamp(value: str, field: str) -> str:
+    text = (value or "").strip()
+    return _timestamp(text, field) if text else ""
+
+
 def _time(value: str, field: str) -> str:
     text = (value or "").strip()
     if not text:
@@ -142,10 +162,14 @@ def standardize_record(table: str, source: dict[str, Any]) -> dict[str, str]:
     for field in DATE_FIELDS.get(table, ()):
         row[field] = _date(row.get(field, ""), field, required=field in required)
     row["created_at"] = _timestamp(row.get("created_at", ""), "created_at")
+    for field in TIMESTAMP_FIELDS.get(table, ()):
+        row[field] = _optional_timestamp(row.get(field, ""), field)
     if table == "feed_records":
         row["feeding_time"] = _time(row.get("feeding_time", ""), "feeding_time")
     for field in TEXT_FIELDS.get(table, ()):
         row[field] = (row.get(field) or "").strip()
+    if table == "market_price_reports":
+        row["price_unit"] = row["price_unit"].replace(" ", "").upper()
     return row
 
 
