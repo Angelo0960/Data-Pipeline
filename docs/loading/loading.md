@@ -495,83 +495,61 @@ broader database recovery situation.
 
 ## 8. Load Acceptance, Rollback, and Completion Rules
 
-The load process determines whether a batch is approved, requires manual review, or must be rejected. Critical validation checks must pass before the loaded data is made available for reporting and analysis.
+### 8.1 Decision rules
 
-### Decision Rules
-
-| Overall Condition | Acceptance Decision | Pipeline Action | Decision Type | Responsible Person/Role |
+| Validation condition | Acceptance decision | Pipeline action | Decision type / responsible role | Current status |
 |---|---|---|---|---|
-| All target tables pass validation and record reconciliation matches | APPROVED | Mark the batch as complete and make the loaded data available for reporting and analysis | Automatic | ETL Pipeline |
-| One or more non-critical warnings are detected, but no critical errors exist | MANUAL REVIEW | Hold batch completion and notify the pipeline administrator for investigation | Manual | ETL Administrator |
-| A critical validation check fails, such as a missing required value, duplicate primary key, or foreign key violation | REJECTED | Roll back the failed transaction, record the error, and prevent the batch from being published | Automatic | ETL Pipeline |
-| Database connection fails or the loading process is interrupted | FAILED | Roll back incomplete changes and retry the batch up to three times, with a five-minute interval between attempts | Automatic | ETL Pipeline |
-| Manual review confirms that the warning has been resolved | APPROVED | Complete the batch and allow the data to be used by downstream reports | Manual | ETL Administrator |
+| Approved bundle, transaction committed, all required target readback checks pass | APPROVED | Publish verified run for reporting | Automatic target design / ETL pipeline | Commit, readback and SUCCESS implemented for seven tables; full-scope publication gate pending |
+| Non-critical operational warning or missing verification evidence | MANUAL REVIEW | Hold publication; investigate and document resolution | Manual / ETL administrator | Proposed policy; no load review state implemented |
+| Invalid or unapproved bundle | REJECTED | Stop without target data writes; retain failure audit | Automatic / loader | Implemented as FAILED |
+| Database or insertion failure | FAILED | Roll back uncommitted changes; stop; audit failure | Automatic / loader | Implemented |
+| Post-insert critical mismatch | REJECTED | Roll back before commit; investigate | Automatic target design / ETL pipeline | Implemented for seven supported tables |
+| Review resolved and all checks pass | APPROVED | Authorize downstream use | Manual / ETL administrator | Proposed policy |
 
-### Validation Summary
+### 8.2 Retry and notification
 
-| Target Table | Validation Check | Expected Result |
+Automatic retries: **0**. Automatic waiting interval: not applicable. Manual retry count and wait time are not enforced in source. Proposed operational policy: at most three manual retries per incident, with at least five minutes between transient-failure attempts; retry only after the cause is corrected and the original handover remains approved. Escalate unresolved failures to the project lead. This policy is not automated.
+
+For a load-only failure, rerun the direct loader on the same approved bundle. The scheduler's `npm run retry -- <pipeline_run_id>` validates the original extraction audit and reruns downstream stages without re-extracting. The entry point is now present; successful retry requires configured dependencies, database and approved bundle. A failed extraction is not eligible for that downstream retry.
+
+The current notification mechanism is console output and audit records, not email or messaging. Proposed manual procedure: ETL administrator monitors the audit, informs the responsible developer or DBA of failed stage, run ID and sanitized error, and escalates unresolved incidents to the project lead. After verified acceptance, the administrator informs downstream report/dashboard users through the team's designated communication channel, including run ID, reporting window, completion time and validated counts. The channel is not configured in the repository.
+
+### 8.3 Validation summary and completion handover
+
+| Target | Required completion evidence | Current evidence in supplied archive |
 |---|---|---|
-| `pig_batches` | Primary key uniqueness and required column validation | PASS when no duplicate IDs or missing required values are found |
-| `feed_records` | Primary key uniqueness and `batch_id` foreign key validation | PASS when all records reference valid pig batches |
-| `vaccination_records` | Primary key uniqueness and `batch_id` foreign key validation | PASS when all records reference valid pig batches |
-| `expenses` | Primary key uniqueness and `batch_id` relationship validation | PASS when all non-NULL batch references are valid |
-| `feed_summary` | Record count and feed quantity reconciliation | PASS when summary values match the loaded feed records |
-| `expense_summary` | Expense total reconciliation | PASS when summary totals match the loaded expense records |
-| `farm_expense_summary` | Expense category and amount reconciliation | PASS when category totals match the loaded expense records |
-| Overall Load | All critical checks and record reconciliation | APPROVED when all critical checks pass and received records equal loaded records plus rejected records |
+| `pig_batches` | Count, unique key, required fields | Input checks and transactional typed-row readback implemented; live execution unverified |
+| `feed_records` | Count, key, parent and quantity totals | Input checks and transactional typed-row readback implemented; live execution unverified |
+| `vaccination_records` | Count, key, parent and required fields | Input checks and transactional typed-row readback implemented; live execution unverified |
+| `expenses` | Count, key, parent/NULL and amount totals | Input checks and transactional typed-row readback implemented; live execution unverified |
+| `feed_summary` | Count, key and feed reconciliation | Pre-load arithmetic and transactional typed-row readback implemented; live execution unverified |
+| `expense_summary` | Count, key and expense reconciliation | Pre-load arithmetic and transactional typed-row readback implemented; live execution unverified |
+| `farm_expense_summary` | Count, category and farm expense reconciliation | Pre-load arithmetic and transactional typed-row readback implemented; live execution unverified |
+| `market_price_reports` | Count, unique ID, price evidence and provenance | Not loaded |
+| `batch_revenue_summary` | Active batch coverage, revenue bounds, market references | Not loaded |
+| `estimated_profit` | Single row, revenue/expense/profit/margin reconciliation and financial approval | Not loaded |
+| Overall | Committed run, readback PASS, traceable audit and publication approval | Not verified; no live load evidence |
 
-After a successful load, the pipeline records the final batch status, record counts, validation results, and completion timestamp. The ETL administrator can use the load logs to monitor the process and confirm that the updated data is available for reporting and analysis.
-
-### Implementation Status and Readiness (Current Repository)
-
-This section supplements the Stage 3 requirements above with the current loader behavior described by the repository source. It is not evidence of a live PostgreSQL load.
-
-#### Current Loader Contract
-
-- The loader source is `pipeline/transformation/load.py`. The orchestrator invokes `python -m pipeline.load`, but `pipeline/load.py` is absent. The migration expected at `pipeline/migrations/001_pipeline_load.sql` and a root `requirements.txt` are also absent. Therefore, the documented end-to-end load is not currently runnable from the repository. The destination is a separate PostgreSQL database, configured through `PIPELINE_DATABASE_URL`, with intended schema `prepapig_etl`.
-- The bundle directory is `pipeline/data/transformed/<pipeline_run_id>/` and contains seven CSVs: `pig_batches_transformed.csv`, `feed_records_transformed.csv`, `vaccination_records_transformed.csv`, `expenses_transformed.csv`, `feed_summary.csv`, `expense_summary.csv`, and `farm_expense_summary.csv`. It also requires `transformation_metadata.json` and a one-record `transformation_log.csv`.
-- The loader requires matching run IDs, `PASS` / `APPROVED` handover status, zero quarantined rows, all seven files, and matching detail counts when accepted counts are supplied in metadata. It validates detail IDs, batch references, and summary arithmetic before database writes. Summary window consistency is not fully checked.
-- Transformation outputs such as market-price reports, batch-revenue summaries, estimated profit, quality reports, quarantine records, and transformation audit outputs are not part of the loader's required files and are not written by it. Persisting these outputs requires a separate scope decision.
-- The target contract has four detail tables and three summary tables: `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, `feed_summary`, `expense_summary`, and `farm_expense_summary`. Farm-level expenses retain a NULL `batch_id` and are summarized separately. The loader writes `pipeline_run_id`, `transformation_run_id`, typed columns, and the original CSV row in `source_record` JSONB. Actual database constraints, indexes, and types remain unverified because the migration is absent.
-
-#### Run, Replacement, and Failure Semantics
-
-- `pipeline_run_id` is the loader's replacement scope; `transformation_run_id` identifies the transformation. The loader does not consume a separate `batch_id` or validate a batch reporting window from metadata. Add those fields through the handover, loader, and audit schema only if required by the final project contract.
-- The loader replaces rows for the selected `pipeline_run_id` in one transaction: it deletes that run's summaries and detail rows, then inserts the parent batches, child details, and summaries. Other run IDs are untouched. This is not source-ID upsert behavior. A transaction failure rolls back the replacement and preserves the previously committed rows for that run.
-- The loader rejects an invalid bundle as a whole; it does not write individual rejected rows or maintain row-level inserted, updated, and rejected counts. The `records_received = records_inserted + records_updated + records_rejected` equation must not be presented as an implemented row-level reconciliation.
-- Retries are manual after the cause is corrected. No automatic retry count/backoff or same-run concurrency lock is implemented. Do not claim that concurrent attempts for one `pipeline_run_id` are safely serialized.
-
-#### Implemented Checks and Remaining Validation Gaps
-
-The loader checks the approved bundle, detail identifiers and relationships, required file columns, available detail counts, and feed/expense summary arithmetic before opening the transaction. It checks that `prepapig_etl.load_runs` exists before writing. It does not currently provide a full target-schema/permission/storage preflight, a same-run duplicate/concurrency guard, or post-insert database readback and reconciliation. Input checks and pre-insert summary calculations do not prove that stored database rows match the approved files. No live database connection or load has been verified.
-
-#### Current Audit and Status
-
-Each attempt has a `load_run_id` and records `pipeline_run_id`, `transformation_run_id`, `SUCCESS` / `FAILED`, start/end timestamps, per-file row counts, bundle directory, and a sanitized error message. The local JSON audit defaults to `data/logs/load/audit/` and can be redirected with `PIPELINE_LOAD_LOG_DIR`; the loader also attempts to record the run in `prepapig_etl.load_runs`. A migration is required for the database ledger. The loader does not separately record `batch_id`, table-level insert/update/reject totals, pre/post check results, or a verified code version. `APPROVED` is the transformation handover decision, not a load status; the loader does not implement `WARNING` or `MANUAL REVIEW` statuses.
-
-Retention periods such as 90 days for operational logs and one year for audit history are proposed policies, not implemented cleanup behavior. Confirm them with the project lead/database administrator. The loader does not create individual rejected-row files; logs must not expose credentials or connection strings.
-
-#### Readiness Items
-
-Before describing Stage 3 as complete or runnable:
-
-1. Supply or correct the `pipeline.load` entry point, the PostgreSQL dependency manifest, and the migration at the path expected by the loader.
-2. Apply the migration to a disposable PostgreSQL database and verify the seven target tables, run-scoped keys, same-run foreign keys, constraints, indexes, and `load_runs` ledger.
-3. Implement or explicitly defer the permission/schema/storage prechecks, same-run concurrency protection, and post-load database readback reconciliation.
-4. Decide whether a separate `batch_id` and reporting-window metadata are required; if so, carry and validate them end to end.
-5. Add integration tests against disposable PostgreSQL for successful load, same-run replacement, isolation of other runs, invalid bundles, rollback, and readback mismatch. Do not use production or Supabase for these tests.
-6. Record actual test and load results only after executing the checks. A corrected document alone does not prove the loader works; dashboard, presentation, team-role, and issue-to-commit evidence are separate final-project deliverables.
+Report final status, linked run IDs, reporting window, received and verified committed counts, failed/rejected counts, validation results and completion timestamp. The current loader returns a JSON success receipt with input row counts and identifiers; the scheduler verifies the receipt. No downstream publication or notification gate is implemented. A receipt verifies the supported scope only, not full Lab 5 acceptance. Full-scope completion requires all ten tables to be loaded and reconciled. Financial estimates must not be published as approved unless independent financial approval is verified; transformation approval alone is insufficient.
 
 ## 9. Common Load Problems and Mitigation
 
-The following problems may occur when loading transformed PrepAPig data into the PostgreSQL target database. Each problem includes its possible cause, impact, and proposed mitigation.
-
-| Problem | Possible Cause | Impact | Mitigation |
+| Problem | Possible cause | Impact | Mitigation |
 |---|---|---|---|
-| Duplicate records after rerunning a batch | The same batch is loaded more than once without checking existing records | Duplicate pig, feed, vaccination, or expense records may affect reporting totals | Check the batch ID and existing primary keys before loading. Use upsert logic or batch-based replacement to prevent duplicate records |
-| Foreign key violation | A child record references a `batch_id` that does not exist in `pig_batches` | The database rejects the affected records or transaction | Load `pig_batches` before child tables. Validate foreign key references before inserting child records |
-| Data type or constraint violation | The incoming data does not match the PostgreSQL column type or required constraints | Records may be rejected and the batch may fail | Validate the incoming schema against the target tables before loading. Record rejected rows and their corresponding error messages |
-| Partial load after interruption | The database connection is lost or the loading process stops before all tables are completed | Some tables may contain incomplete data, resulting in inconsistent reports | Use database transactions for the batch load. Roll back incomplete changes and rerun the failed batch |
-| Database connection failure | PostgreSQL is unavailable, connection settings are incorrect, or the database server is overloaded | The pipeline cannot write data to the target database | Verify database availability and connection settings before loading. Retry the connection up to three times with a five-minute interval |
-| Incorrect summary totals | Not all source records were loaded successfully or the summary data does not match the loaded records | Feed and expense reports may display inaccurate totals | Reconcile the summary tables against the loaded `feed_records` and `expenses` data. Reject or hold the batch when totals do not match |
-| Slow loading performance | Large batches, excessive individual insert operations, or database resource limitations | The load takes longer and delays report availability | Use bulk inserts or batch inserts, review database indexes, and schedule loading during off-peak hours |
+| Loader cannot start | Dependencies not installed or incorrect invocation | Scheduled chain stops | Install supplied requirements and invoke `python -m pipeline.load` |
+| Destination not initialized | Migration not applied or schema incomplete | Load fails before or during writes | Apply supplied migration to a disposable PostgreSQL destination before deployment |
+| Duplicate or inflated totals | Overlapping runs or concurrent writers | Incorrect reporting or conflicting replacements | Run-scoped replacement and same-run advisory lock; filter reports by intended run/window |
+| Foreign key violation | Child references parent absent from same run | Bundle rejected or transaction fails | Ensure approved handover includes required parent; never invent parent IDs |
+| Invalid data type | Malformed UUID, decimal, date or timestamp | Load fails and rolls back | Correct upstream data and approve replacement handover |
+| Partial load or interruption | Connection loss or process failure | Attempt fails; prior committed run may remain | Transaction rollback, inspect audit and retry approved bundle |
+| Storage exhaustion or locking | Insufficient capacity or competing transactions | Slow or failed load | DBA capacity and lock prechecks; approved off-peak schedule; implement measurable storage guard |
+| Incorrect summary totals | Missing details, duplicate summary keys or mismatched windows | Misleading reports | Validate input totals and use implemented target readback; add complete duplicate/window checks |
+| Audit unavailable | Disk permission or database failure | Incomplete traceability | Protect both audit destinations, inspect console warnings, reconcile audit with target before publication |
+| Missing financial outputs in destination | Loader supports only seven files | Market evidence and financial reports unavailable | Extend migration, input validation, transaction writes, audit and readback to all ten files; preserve independent financial approval |
+| Slow load | Large bundle and repeated inserts | Delayed reporting | Monitor duration, verify indexes, benchmark `executemany` and set a completion SLA |
+
+### Source references and readiness
+
+Repository sources: `pipeline/transformation/load.py` (bundle inspection, conversions, writes, audit and CLI); `pipeline/transformation/transform.py` (metadata, summary counts and handover); `pipeline/transformation/orchestrate.py` (stage invocation); `scheduler.js`, `package.json` and `docs/scheduling.md` (daily schedule, retry and scheduler audit). Lab 5 supplies the required nine-section structure.
+
+Outstanding implementation requirements: extend loader and migration to all ten data files, including `market_price_reports_transformed.csv`, `batch_revenue_summary.csv` and `estimated_profit.csv`; strengthen privilege checks to verify each grant independently; verify deployed DDL, storage capacity, complete metadata counts and window consistency; expand audit fields and configure completion SLA and operational policies. The supplied entry point, migration, dependency manifest, schema/column preflight, same-run advisory locking and seven-table readback are present. Execute the supplied unit and integration tests against a disposable PostgreSQL database, including successful load, same-run replacement, other-run isolation, invalid bundles, rollback and readback mismatch. No tests or live database operations were performed for this documentation update. No source code, migration, configuration or other project files were modified.
