@@ -1,172 +1,84 @@
-
-## Stage 3: Data Load Documentation
+# Stage 3: Data Load Documentation
 
 ## Objective
 
-The objective of this stage is to load the validated and transformed dataset into the target PostgreSQL database and ensure that the loaded data is complete, accurate, traceable, and ready for reporting, dashboards, and analysis.
+The objective of Stage 3 is to load approved transformed PrepAPig data into a separate PostgreSQL reporting database and ensure completeness, accuracy, traceability and availability for reporting, dashboards and analysis. The pipeline is batch-only; streaming, micro-batch and real-time loading are excluded.
 
-The pipeline uses batch processing, where data is loaded in scheduled and bounded batches. Streaming, micro-batch, and real-time loading are outside the scope of this stage.
+This specification follows Lab 5. **Implemented** means behavior present in the supplied source code, not a successful deployment test. **Required / pending** identifies a Lab 5 control not implemented or not verifiable in the supplied repository. Proposed operational policies require team approval. No database execution results are claimed.
 
-> **Implementation note:** Sections 1–9 describe the Stage 3 target requirements and proposed controls; they do not mean every control is implemented. The implementation-status addendum after Section 8 records current repository behavior and known gaps. Where the target design differs from the implementation, use that addendum to distinguish the two.
+## 1. Load Source and Target Specification
 
-### 1. Load Source and Target Specification
+### 1.1 Load input
 
-#### 1.1 Load Input
+The required Stage 3 scope comprises five transformed detail files, three summaries and two financial estimates (ten data files), plus two control files. The current loader supports seven of these data files; the three additional files below are required but pending implementation. The loader consumes the approved transformation bundle at `pipeline/data/transformed/<pipeline_run_id>/` by default. The scheduler permits a different data root through `PIPELINE_DATA_DIR`. Loading does not extract new source records or repeat business transformations.
 
-The load stage receives the approved, transformed output produced by the
-data transformation process. It uses the transformed files only. It does
-not retrieve new records from the operational database or repeat
-data-cleaning and transformation operations.
+| Input file | Target / purpose |
+|---|---|
+| `pig_batches_transformed.csv` | `pig_batches`: parent batch records |
+| `feed_records_transformed.csv` | `feed_records`: feed consumption |
+| `vaccination_records_transformed.csv` | `vaccination_records`: vaccination history |
+| `expenses_transformed.csv` | `expenses`: batch and farm expenses |
+| `market_price_reports_transformed.csv` | `market_price_reports`: market price evidence — pending |
+| `feed_summary.csv` | `feed_summary`: feed totals by pig batch |
+| `expense_summary.csv` | `expense_summary`: expense totals by pig batch |
+| `farm_expense_summary.csv` | `farm_expense_summary`: NULL-batch expenses by expense type, including record counts |
+| `batch_revenue_summary.csv` | `batch_revenue_summary`: estimated revenue range per active batch — pending |
+| `estimated_profit.csv` | `estimated_profit`: farm-level estimated profit range — pending |
+| `transformation_metadata.json` | Approved handover, identifiers, counts and window |
+| `transformation_log.csv` | Exactly one matching transformation run record |
 
-The expected input files are:
+The transformation metadata contains `pipeline_run_id`, `transformation_run_id`, `window_start` and `window_end`. The pipeline run ID identifies the ETL batch and is also the replacement scope. A separate ETL `batch_id` is not consumed; the detail field `batch_id` identifies a pig batch, not an ETL execution. The transformation window is carried in metadata and summary CSVs, but the loader does not fully validate or audit it. Example identifier formats: `PREPAPIG_<run-id>`, `TRN_<run-id>`, and ISO-8601 window timestamps. These are formats, not observed executions.
 
-  ---------------------------------------------------------------------------
-  Transformed file                        Description
-  --------------------------------------- -----------------------------------
-  `pig_batches_transformed.csv`           Validated pig batch records
+### 1.2 Target system
 
-  `feed_records_transformed.csv`          Validated feed records
+| Item | Specification |
+|---|---|
+| Target | PrepAPig reporting database, separate from the operational Supabase source |
+| DBMS | PostgreSQL |
+| Schema | `prepapig_etl` |
+| Connection | `PIPELINE_DATABASE_URL` environment variable; no credentials in documentation |
+| Purpose | Store approved run-scoped detail and aggregate records and load audit history |
 
-  `vaccination_records_transformed.csv`   Validated vaccination records
+### 1.3 Load method and schedule
 
-  `expenses_transformed.csv`              Validated expense records
+The implementation is in `pipeline/transformation/load.py`, using Python, psycopg and parameterized `executemany` inserts. It deletes existing rows for the selected pipeline run and inserts the approved replacement within a transaction. It does not use SQL upsert or truncate entire tables.
 
-  `feed_summary.csv`                      Feed-consumption totals grouped by
-                                          batch and reporting window
+The Node.js scheduler (`scheduler.js`, node-cron) is configured for **daily** execution at `PREPAPIG_DAILY_TIME` (`HH:MM`) in `PREPAPIG_TIMEZONE` (IANA timezone). No actual clock time or timezone is supplied. Loading follows successful extraction, approved handover and successful transformation. The scheduler stops at the first failed stage and checks the returned load receipt. `noOverlap: true` prevents overlapping scheduled invocations within one scheduler process, not across hosts or manual invocations.
 
-  `expense_summary.csv`                   Expense totals grouped by batch and
-                                          reporting window
+From the repository root, the actual loader module exposes these commands (requires installed dependencies, a configured separate destination and application of the supplied migration):
 
-  `farm_expense_summary.csv`              Farm-level expense totals grouped by
-                                          expense type, including record count
-  ---------------------------------------------------------------------------
-
-The bundle also requires two run-control files: `transformation_metadata.json`
-and `transformation_log.csv`. These are not data CSVs. Other transformation
-outputs are not load inputs unless the project separately approves their scope.
-
-Each load must be associated with its transformation run ID, pipeline
-run ID, batch ID, and reporting window. These identifiers are recorded
-so that the loaded records can be traced to the correct transformed
-output.
-
-The transformed files are expected to be stored in the run-specific
-output directory:
-
-``` text
-pipeline/data/transformed/<pipeline_run_id>/
+```powershell
+python -m pipeline.load --migrate-only
+python -m pipeline.load pipeline/data/transformed/<pipeline_run_id>
 ```
 
-Only a complete and approved handover is accepted for loading. If a
-required file is missing, unreadable, or has an incompatible structure,
-the load is stopped and the issue is recorded.
+Replace the placeholder with the approved run ID. The wrapper `pipeline/load.py`, migration `pipeline/migrations/001_pipeline_load.sql` and root `requirements.txt` are present in the latest archive. Install dependencies with `python -m pip install -r requirements.txt` and apply the migration using an authorized destination administrator. The orchestrator invokes `python -m pipeline.load`. Deployment readiness still requires configuration and successful integration tests; the three additional datasets remain unsupported.
 
-#### 1.2 Target System
+Scheduler commands defined in `package.json` are `npm run validate-schedule`, `npm run schedule` and `npm run retry -- <pipeline_run_id>`.
 
-  -----------------------------------------------------------------------
-  Item                                Specification
-  ----------------------------------- -----------------------------------
-  Target system                       PrepAPig reporting database
+### 1.4 Scope, order and expected volume
 
-  Database management system          PostgreSQL
+| Order | Table | Expected records |
+|---:|---|---|
+| 1 | `pig_batches` | Accepted pig batch records |
+| 2 | `feed_records` | Accepted feed records |
+| 3 | `vaccination_records` | Accepted vaccination records |
+| 4 | `expenses` | Accepted expense records |
+| 5 | `feed_summary` | Feed summary CSV rows |
+| 6 | `expense_summary` | Batch expense summary CSV rows |
+| 7 | `farm_expense_summary` | Farm expense summary CSV rows |
+| 8 | `market_price_reports` | Accepted market price records — pending |
+| 9 | `batch_revenue_summary` | One row per active batch — pending |
+| 10 | `estimated_profit` | One farm-level row — pending |
+| 11 | `load_runs` | One success audit row per successful attempt |
 
-  Target database                     Configured PostgreSQL database
+Detail counts are obtained from `counts.<table>.accepted_records` in transformation metadata when present; the loader compares them to CSV counts. Summary counts are available in `summary_rows` in transformation metadata, but the loader currently counts summary CSV rows without comparing that metadata field. No fixed record volume is assumed. The required completion window is not configured or enforced; the team must set a measurable maximum duration based on representative load tests. No measured load duration is supplied.
 
-  Target schema                       `prepapig_etl`
+Market-price reports, batch-revenue summaries and estimated profit are required in the expanded Stage 3 scope but are not supported by the current loader. Quality reports and quarantine files remain outside the data-table scope. The first seven entries above reflect existing insertion order; entries 8–10 are proposed additions. Financial approval is independent of transformation approval. A manually approved quarantined bundle is not eligible for the current loader.
 
-  Purpose                             Store validated detail records and
-                                      summary data for reporting and
-                                      analysis
-  -----------------------------------------------------------------------
+### 1.5 Limitations, assumptions and access
 
-The load process uses a database account with only the permissions
-required to write to the target schema and read the information needed
-for validation. Credentials and connection secrets are stored in
-environment variables and are not included in this document or in log
-files.
-
-#### 1.3 Load Method
-
-The load is performed by the Python loading module (`pipeline.load`). It
-reads the approved transformed files and writes the records to the
-PostgreSQL target.
-
-The load is batch-based. A batch is started after the transformed output
-is ready and approved. The process does not use streaming, micro-batch,
-or real-time loading.
-
-The proposed write method is a bulk or batch insert with upsert behavior
-for records that already exist. This reduces repeated row-by-row
-database operations and allows a batch to be safely rerun.
-
-The load schedule is dependent on the completion and approval of the
-transformation output. A fixed execution time should only be configured
-when the project schedule and operating environment have been finalized.
-
-#### 1.4 Load Scope and Order
-
-The load covers the four detail tables and the summary outputs listed
-below.
-
-  ---------------------------------------------------------------------------
-                    Load order Target table or output   Purpose
-  ---------------------------- ------------------------ ---------------------
-                             1 `pig_batches`            Parent records for
-                                                        pig batches
-
-                             2 `feed_records`           Feed records
-                                                        associated with pig
-                                                        batches
-
-                             3 `vaccination_records`    Vaccination records
-                                                        associated with pig
-                                                        batches
-
-                             4 `expenses`               Expense records,
-                                                        including records
-                                                        that may not be
-                                                        assigned to a
-                                                        specific batch
-
-                             5 `feed_summary`           Feed-consumption
-                                                        totals grouped by
-                                                        batch and reporting
-                                                        window
-
-                             6 `expense_summary`        Expense totals
-                                                        grouped by batch and
-                                                        reporting window
-
-                             7 `farm_expense_summary`   Expense totals
-                                                        grouped by expense
-                                                        type and reporting
-                                                        window
-  ---------------------------------------------------------------------------
-
-The parent table is loaded before its related detail tables. Summary
-tables are loaded after their contributing detail records. The expected
-record count for each table is taken from the transformation handover
-metadata rather than estimated in the load stage.
-
-The load must complete within the batch processing window established by
-the project. The actual expected duration and record volume should be
-monitored and adjusted using recorded load results.
-
-#### 1.5 Limitations and Assumptions
-
--   The load uses only the approved transformed handover.
--   The target PostgreSQL database and `prepapig_etl` schema must exist
-    before loading.
--   The loading account must have the required insert, update, and
-    select permissions.
--   The load depends on valid database connectivity and sufficient
-    target storage.
--   A load must not begin while another load for the same batch is still
-    running.
--   The load does not perform new extraction, cleaning, or business
-    calculations.
--   The load schedule and exact batch time depend on the configured
-    execution environment.
+The runtime account is the account configured in `PIPELINE_DATABASE_URL`; its actual role name and grants are not supplied. Required least-privilege grants are CONNECT to the destination, USAGE on the schema, INSERT and DELETE on the seven data tables, INSERT on `load_runs`, and SELECT for validation and reporting checks. Migration privileges belong to a separately authorized administrator. The expanded scope additionally requires INSERT, DELETE and validation SELECT on the three proposed tables. UPDATE is not required for the current replacement algorithm. Actual grants must be verified. Target storage, database availability, locks and single-writer operation are deployment dependencies. The loader enforces a transaction-scoped advisory lock for the same pipeline run; storage capacity is not checked.
 
 ### 2. Target Tables and Column Specification
 
