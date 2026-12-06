@@ -80,108 +80,67 @@ Market-price reports, batch-revenue summaries and estimated profit are required 
 
 The runtime account is the account configured in `PIPELINE_DATABASE_URL`; its actual role name and grants are not supplied. Required least-privilege grants are CONNECT to the destination, USAGE on the schema, INSERT and DELETE on the seven data tables, INSERT on `load_runs`, and SELECT for validation and reporting checks. Migration privileges belong to a separately authorized administrator. The expanded scope additionally requires INSERT, DELETE and validation SELECT on the three proposed tables. UPDATE is not required for the current replacement algorithm. Actual grants must be verified. Target storage, database availability, locks and single-writer operation are deployment dependencies. The loader enforces a transaction-scoped advisory lock for the same pipeline run; storage capacity is not checked.
 
-### 2. Target Tables and Column Specification
+## 2. Target Tables and Column Specification
 
-The target schema stores detail-level farming records and separately
-generated summaries. Original UUID identifiers are preserved. The
-`batch_id` field links child records to their parent pig batch.
+The seven supported data tables and audit table are defined in `pipeline/migrations/001_pipeline_load.sql`. The specifications below distinguish actual migration definitions from proposed definitions for the three pending tables. The migration has not been applied or verified against a live database in this review.
 
-#### 2.1 Detail Tables
+### 2.1 Table classification, purpose and proposed keys
 
-  -------------------------------------------------------------------------------------------------------------------------
-  Target table            Type            Primary key Important columns and data types  Foreign keys and    Purpose
-                                                                                        constraints         
-  ----------------------- --------------- ----------- --------------------------------- ------------------- ---------------
-  `pig_batches`           Parent/detail   `id UUID`   `batch_code VARCHAR(50)`,         `id` is primary     Stores pig
-                                                      `pig_count INTEGER`,              key; `batch_code`   batch
-                                                      `start_weight DECIMAL(10,2)`,     is unique; required information
-                                                      `current_weight DECIMAL(10,2)`,   identifiers and     
-                                                      `date_acquired DATE`,             required values     
-                                                      `created_at TIMESTAMP`            must not be null    
+| Table | Type | Purpose / reason for inclusion | Key (actual for supported tables; proposed otherwise) | Foreign key |
+|---|---|---|---|---|
+| `pig_batches` | Dimension-like parent | Batch attributes and parent relationships | `(pipeline_run_id, id)` | None |
+| `feed_records` | Fact/detail | Feed consumption events | `(pipeline_run_id, id)` | `(pipeline_run_id, batch_id)` → `pig_batches` |
+| `vaccination_records` | Fact/detail | Vaccination events and due dates | `(pipeline_run_id, id)` | Same-run pig batch |
+| `expenses` | Fact/detail | Batch and farm expenses | `(pipeline_run_id, id)` | Same-run pig batch when non-null |
+| `feed_summary` | Aggregate | Feed totals per batch/run | UNIQUE `(pipeline_run_id, batch_id, window_start, window_end)`; no PK | Same-run pig batch |
+| `expense_summary` | Aggregate | Batch expense totals per run | UNIQUE `(pipeline_run_id, batch_id, window_start, window_end)`; no PK | Same-run pig batch |
+| `farm_expense_summary` | Aggregate | Farm expense totals and counts per category/run | UNIQUE `(pipeline_run_id, expense_type, window_start, window_end)`; no PK | None |
+| `market_price_reports` | Fact/detail (pending) | Market price evidence | `(pipeline_run_id, id)` | None |
+| `batch_revenue_summary` | Financial estimate (pending) | Revenue range per active batch | `(pipeline_run_id, batch_id)` | Same-run batch and nullable market report reference |
+| `estimated_profit` | Financial estimate (pending) | Farm-level profit range | `pipeline_run_id` | Nullable same-run market report reference |
+| `load_runs` | Audit/control | Trace load attempts and failures | `load_run_id` | None; failed attempts may use unknown identifiers |
 
-  `feed_records`          Detail/child    `id UUID`   `batch_id UUID`,                  `batch_id`          Stores feed
-                                                      `feed_type VARCHAR`,              references          records
-                                                      `quantity_kg DECIMAL(10,2)`,      `pig_batches.id`;   associated with
-                                                      `feeding_date DATE`,              quantity must be    a batch
-                                                      `feeding_time VARCHAR(20)`,       non-negative        
-                                                      `created_at TIMESTAMP`                                
+### 2.2 Column contract
 
-  `vaccination_records`   Detail/child    `id UUID`   `batch_id UUID`,                  `batch_id`          Stores
-                                                      `vaccine_name VARCHAR`,           references          vaccination
-                                                      `vaccination_date DATE`,          `pig_batches.id`;   history and
-                                                      `next_due_date DATE`,             optional fields may due-date
-                                                      `dosage VARCHAR`,                 remain null when    information
-                                                      `administered_by VARCHAR`,        permitted           
-                                                      `created_at TIMESTAMP`                                
+All seven currently supported data tables receive `pipeline_run_id` (TEXT), `transformation_run_id` (TEXT) and `source_record` (JSONB). All four detail tables also receive `id` (UUID) and `created_at` (TIMESTAMPTZ). The loader preserves the original CSV row as JSONB, converts UUIDs, dates, times, timestamps and decimals, and supplies run identifiers explicitly.
 
-  `expenses`              Detail/child    `id UUID`   `batch_id UUID`,                  `batch_id`          Stores
-                                                      `expense_type VARCHAR`,           references          farm-level and
-                                                      `amount DECIMAL(10,2)`,           `pig_batches.id`    batch-related
-                                                      `expense_date DATE`,              when supplied;      expenses
-                                                      `description VARCHAR`,            `batch_id` may be   
-                                                      `created_at TIMESTAMP`            null for farm-level 
-                                                                                        expenses; amount    
-                                                                                        must follow the     
-                                                                                        approved numeric    
-                                                                                        rules               
-  -------------------------------------------------------------------------------------------------------------------------
+| Table | Actual migration columns (NOT NULL unless marked nullable) |
+|---|---|
+| `pig_batches` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `id UUID NOT NULL`; `batch_code TEXT NOT NULL`; `pig_count INTEGER NOT NULL`; `breed TEXT` (nullable); `start_weight NUMERIC(12, 2)` (nullable); `current_weight NUMERIC(12, 2)` (nullable); `date_acquired DATE` (nullable); `status TEXT` (nullable); `created_at TIMESTAMPTZ NOT NULL`; `weight_change NUMERIC(12, 2)` (nullable); `source_record JSONB NOT NULL` |
+| `feed_records` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `id UUID NOT NULL`; `batch_id UUID NOT NULL`; `feed_type TEXT NOT NULL`; `quantity_kg NUMERIC(12, 2) NOT NULL`; `feeding_date DATE NOT NULL`; `feeding_time TIME` (nullable); `notes TEXT` (nullable); `created_at TIMESTAMPTZ NOT NULL`; `source_record JSONB NOT NULL` |
+| `vaccination_records` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `id UUID NOT NULL`; `batch_id UUID NOT NULL`; `vaccine_name TEXT NOT NULL`; `vaccination_date DATE NOT NULL`; `next_due_date DATE` (nullable); `administered_by TEXT` (nullable); `dosage TEXT` (nullable); `notes TEXT` (nullable); `status TEXT` (nullable); `created_at TIMESTAMPTZ NOT NULL`; `source_record JSONB NOT NULL` |
+| `expenses` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `id UUID NOT NULL`; `batch_id UUID` (nullable); `expense_type TEXT NOT NULL`; `amount NUMERIC(12, 2) NOT NULL`; `expense_date DATE NOT NULL`; `description TEXT` (nullable); `created_at TIMESTAMPTZ NOT NULL`; `source_record JSONB NOT NULL` |
+| `feed_summary` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `batch_id UUID NOT NULL`; `total_feed_kg NUMERIC(14, 2) NOT NULL`; `window_start TEXT NOT NULL DEFAULT ''`; `window_end TEXT NOT NULL DEFAULT ''`; `source_record JSONB NOT NULL` |
+| `expense_summary` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `batch_id UUID NOT NULL`; `total_expense NUMERIC(14, 2) NOT NULL`; `window_start TEXT NOT NULL DEFAULT ''`; `window_end TEXT NOT NULL DEFAULT ''`; `source_record JSONB NOT NULL` |
+| `farm_expense_summary` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `expense_type TEXT NOT NULL`; `record_count INTEGER NOT NULL`; `total_expense NUMERIC(14, 2) NOT NULL`; `window_start TEXT NOT NULL DEFAULT ''`; `window_end TEXT NOT NULL DEFAULT ''`; `source_record JSONB NOT NULL` |
+| `load_runs` | `load_run_id TEXT PRIMARY KEY`; `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'FAILED'))`; `started_at TIMESTAMPTZ NOT NULL`; `ended_at TIMESTAMPTZ` (nullable); `row_counts JSONB NOT NULL DEFAULT '{}'::jsonb`; `error_message TEXT NOT NULL DEFAULT ''` |
 
-The load uses each table's source UUID `id` as its match key. The
-original UUID values are preserved; new identifiers are not generated
-during loading.
+Detail UUIDs and timezone-aware `created_at` timestamps are required by the loader. All expected detail CSV headers must exist even when a value is optional. Decimal parsing requires finite values with no more than two decimal places. It does not independently enforce every business range or nonnegative rule.
 
-The `batch_id` relationship is checked before child records are written.
-A child record with a non-null `batch_id` that does not match a row in
-`pig_batches.id` must not be loaded.
+### 2.2a Required additional table columns (pending implementation)
 
-#### 2.2 Summary Tables
+The following columns are derived from `transform.py` and `business_rules.py`. Types and keys are proposed destination specifications, not deployed DDL. Each table also requires `pipeline_run_id`, `transformation_run_id` (TEXT) and `source_record` (JSONB). Preserve blank unavailable estimates as NULL, not zero; preserve provenance, status and quality indicators.
 
-  ------------------------------------------------------------------------------------------
-  Target table             Type           Key fields        Important columns Purpose
-  ------------------------ -------------- ----------------- ----------------- --------------
-  `feed_summary`           Aggregate      `batch_id`,       `total_feed_kg`   Stores total
-                                          `window_start`,                     feed quantity
-                                          `window_end`,                       for each batch
-                                          `run_id`                            and reporting
-                                                                              window
+| Table | Source columns grouped by proposed SQL type |
+|---|---|
+| `market_price_reports` | UUID: `id`; TEXT: `location`, `price_unit`, `reported_location`, `summary`, `confidence`, `sources`, `status`, `error_message`, `price_classification`; NUMERIC: `price_min`, `price_max`; DATE: `reported_date`; TIMESTAMPTZ: `checked_at`, `expires_at`, `created_at` |
+| `estimated_profit` | TIMESTAMPTZ: `window_start`, `window_end`; TEXT: `currency`, `currency_evidence`, `farm_location`, `farm_location_source`, `location_match_status`, `market_price_cache_status`, `expense_scope`, `expense_coverage_status`, `market_price_location`, `market_price_unit`, `market_price_confidence`, `market_price_classification`, `market_price_status`, `market_price_summary`, `market_price_sources`, `financial_context_provenance`, `financial_context_validation_status`, `estimation_status`, `approval_status`, `quality_indicators`; INTEGER: `market_price_age_days`, `active_batch_count`, `eligible_batch_count`, `ineligible_batch_count`, `expense_record_count`; DATE: `expense_observed_start_date`, `expense_observed_end_date`, `market_price_report_date`, `reporting_period_start`, `reporting_period_end`; NUMERIC: `total_estimated_revenue_min`, `total_estimated_revenue_max`, `total_recorded_expenses`, `estimated_profit_min`, `estimated_profit_max`, `profit_margin_min_percent`, `profit_margin_max_percent`, `market_price_min_per_kg`, `market_price_max_per_kg`; UUID: `market_price_report_id` |
+| `batch_revenue_summary` | UUID: `batch_id`, `market_price_report_id`; TEXT: `batch_code`, `batch_status`, `weight_basis`, `market_price_location`, `market_price_unit`, `market_price_sources`, `market_price_classification`, `market_price_status`, `market_price_summary`, `market_price_confidence`, `estimate_status`, `quality_indicators`, `farm_location`, `farm_location_source`, `location_match_status`, `market_price_cache_status`; INTEGER: `active_pig_count`, `market_price_age_days`; NUMERIC: `recorded_current_weight_kg`, `total_batch_weight_kg`, `market_price_min_per_kg`, `market_price_max_per_kg`, `estimated_revenue_min`, `estimated_revenue_max`; DATE: `market_price_report_date`; TIMESTAMPTZ: `window_start`, `window_end` |
 
-  `expense_summary`        Aggregate      `batch_id`,       `total_expense`   Stores total
-                                          `window_start`,                     expenses for
-                                          `window_end`,                       each batch and
-                                          `run_id`                            reporting
-                                                                              window
+### 2.3 Constraints, defaults and indexes
 
-  `farm_expense_summary`   Aggregate      `expense_type`,   `total_amount`    Stores expense
-                                          `window_start`,                     totals grouped
-                                          `window_end`,                       by expense
-                                          `run_id`                            type
-  ------------------------------------------------------------------------------------------
+| Control | Actual migration / remaining requirement |
+|---|---|
+| NOT NULL | As specified in Section 2.2; nullable expense batch reference preserved. |
+| UNIQUE / PK | Four detail composite primary keys, unique run/batch code, three summary composite UNIQUE constraints and audit primary key as above. |
+| Foreign keys | Same-run batch references for feed, vaccination, expenses and batch summaries. |
+| CHECK | Audit status restricted to SUCCESS or FAILED. No database CHECK for nonnegative values or window order; transformation rules remain required. |
+| Defaults | Summary windows default to empty text; audit row_counts defaults to empty JSONB and error_message to empty text. |
+| Indexes | `pig_batches_run_idx`, `feed_records_run_batch_idx`, `vaccination_records_run_batch_idx`, `expenses_run_batch_idx`, `load_runs_pipeline_run_idx`, plus indexes backing PK/UNIQUE constraints. No partitioning defined. |
+| Pending tables | Add proposed keys, nullability, checks and indexes for all three additional tables in a future migration. |
 
-Summary records must retain the reporting window and run ID. These
-fields identify the data included in each aggregate and help prevent
-records from different processing windows from being mixed.
+The replacement/match scope for all seven tables is `pipeline_run_id`. No SCD Type 2 history columns are used. Different runs can preserve separate copies of the same source ID; reports must select appropriate runs rather than sum overlapping copies indiscriminately.
 
-#### 2.3 Constraints and Indexes
-
-The following constraints are required for reliable loading:
-
--   Primary key constraints prevent duplicate record identifiers.
--   Unique constraints apply to business identifiers that must be
-    unique, such as `pig_batches.batch_code`.
--   Foreign key constraints maintain the relationship between
-    `pig_batches` and its child tables.
--   Required columns must satisfy their `NOT NULL` constraints.
--   Numeric fields such as `pig_count`, `quantity_kg`, weights, and
-    `amount` must satisfy the applicable data rules.
--   Indexes should be maintained on primary keys and frequently used
-    relationship or matching fields, especially `batch_id`.
--   Summary tables should have a unique key covering the grouping fields
-    and reporting window so that a repeated batch does not create
-    duplicate summaries.
-
-Only constraints and indexes required by the target schema should be
-created. Any schema change must be applied and checked before the load
-begins.
 
 ### 3. Load Strategy and Rules
 
