@@ -187,346 +187,109 @@ Pre-load validation is performed before the Python loading module (`pipeline.loa
 
 For each check, the table identifies the **Check Name**, **Target**, **Purpose**, **Validation Criteria**, and **Severity**. A **Critical** failure stops the load. A **Non-critical** warning is recorded and reviewed.
 
-### 4.1 Pre-Load Validation Checklist
+## 4. Pre-Load Validation Checks
 
-| Check Name                              | Target                                              | Purpose                                                                                  | Validation Criteria                                                                                                                                                                                | Severity |
-|:----------------------------------------|:----------------------------------------------------|:-----------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:---------|
-| Target Connection and Write Permissions | PostgreSQL database and `prepapig_etl` schema       | Confirm that the loading module can connect and perform the required database operations | Connection succeeds; the loading account has the required `INSERT`, `UPDATE`, and `SELECT` permissions                                                                                             | Critical |
-| Target Schema Match                     | Seven target tables in `prepapig_etl`               | Prevent missing-table, missing-column, and data-type errors                              | All seven target tables and required columns exist; column names and data types match the approved target data contract                                                                            | Critical |
-| Transformation Handover Status          | Transformation handover metadata                    | Ensure that only approved transformed data is loaded                                     | Handover status is `APPROVED`; transformation run ID, pipeline run ID, batch ID, and reporting window are present                                                                                  | Critical |
-| Input File Completeness                 | Four detail files and three summary files           | Prevent an incomplete batch from being loaded                                            | All seven required transformed files exist in the run-specific output directory and are readable                                                                                                   | Critical |
-| Input Record Count                      | Transformed files and handover metadata             | Confirm that the received files match the approved handover                              | Actual record count for each file equals the expected count recorded in the handover metadata                                                                                                      | Critical |
-| Parent and Foreign-Key Check            | `pig_batches.id` and child-table `batch_id` columns | Prevent child records from referencing a missing pig batch                               | Every non-null `batch_id` in `feed_records`, `vaccination_records`, and `expenses` matches an existing or incoming `pig_batches.id`; a null `expenses.batch_id` is allowed for farm-level expenses | Critical |
-| Duplicate Batch Check                   | Batch/load history using `batch_id`                 | Avoid processing a batch that has already completed successfully                         | The batch is not already recorded with final status `SUCCESS`, and no load for the same batch is currently running                                                                                 | Critical |
-| Target Storage Availability             | PostgreSQL target database                          | Ensure that the database can accommodate the incoming batch                              | Sufficient target storage is available for the expected load                                                                                                                                       | Critical |
+Critical failures stop loading. The following table distinguishes actual input checks from required but pending target checks.
 
-### 4.2 Required Transformed Input Files
+| Check name | Target | Purpose | Passing criterion | Severity / status |
+|---|---|---|---|---|
+| Connection and permissions | PostgreSQL | Confirm access | Connection succeeds; required grants from Section 1.5 verified | Critical; connection and schema/table privilege preflight implemented. Verify each required privilege independently: the comma-separated privilege test can succeed when only one listed privilege is held |
+| Target schema match | Ten required tables and `load_runs` | Prevent incompatible writes | All required columns/types/constraints match approved DDL | Critical; schema, table and column presence checked for seven data tables plus audit; exact types, constraints and indexes not checked by preflight |
+| Approved handover | Metadata and log | Prevent unapproved loads | PASS and APPROVED, zero quarantined rows, matching safe run IDs and folder name; exactly one log row | Critical; implemented |
+| Input completeness | Ten CSVs and two control files | Prevent partial bundle | All required files readable and required headers present | Critical; seven CSVs and two control files checked; three additional CSV checks pending |
+| Input counts | Metadata and CSVs | Detect missing rows | Every detail and summary count equals approved metadata | Critical; detail counts checked only when supplied; summary metadata comparison pending |
+| Detail identifiers | Four detail CSVs | Prevent duplicate or malformed IDs | Nonblank valid UUIDs; zero duplicate trimmed IDs; unique nonblank trimmed batch codes | Critical; implemented (canonical UUID duplicate checking not explicit) |
+| Parent references | Detail CSVs | Prevent orphan facts | Every required child batch reference matches incoming parent; NULL allowed only for expenses | Critical; implemented |
+| Summary run identity | Three summary CSVs | Prevent mixed runs | Every summary pipeline ID equals bundle ID | Critical; implemented; full window validation pending |
+| Summary arithmetic | Detail and summary CSVs | Confirm approved totals | Feed sums by batch, assigned expense sums by batch, NULL-batch expense sums and counts by type match | Critical; implemented before writes; duplicate summary keys can be masked by dictionary construction |
+| Type compatibility | CSV values | Prevent malformed writes | UUID, finite two-decimal numeric, integer, ISO date/time and timezone-aware timestamp conversions succeed | Critical; partly during insertion transaction, not complete preflight |
+| Duplicate/concurrent batch | Run ledger and lock | Prevent conflicting writes | No concurrent writer for same run; completed run eligible for explicit replacement | Critical; transaction-scoped same-run advisory lock implemented; scheduler noOverlap limited to one process |
+| Financial input validation | Three additional CSVs and metadata | Verify financial lineage | Market IDs unique; counts match metadata; one revenue row per active batch and one profit row; matching run/window, valid nullable market references and preserved estimate/approval status | Critical; pending loader implementation |
+| Financial arithmetic | Revenue, profit, expenses and market reports | Verify estimates | Eligible revenue equals recorded `current_weight` (already total batch weight; do not multiply by pig count again) × price bounds; profit equals eligible revenue totals minus all recorded expenses; margin matches profit/revenue when nonzero; verify currency, location, cache and financial approval | Critical; pending loader implementation |
+| Storage availability | Destination and audit disk | Prevent disk exhaustion | Proposed: free capacity ≥ estimated data, index, WAL and audit growth plus approved safety reserve | Critical; no threshold, estimate or automated check implemented |
 
-The load receives the following seven files from the transformation stage. They are expected in the run-specific directory:
-
-`pipeline/data/transformed/<pipeline_run_id>/`
-
-| Load Order | Transformed Input File                | Target Table           | Description                                                    |
-|-----------:|:--------------------------------------|:-----------------------|:---------------------------------------------------------------|
-|          1 | `pig_batches_transformed.csv`         | `pig_batches`          | Validated pig batch records; parent records for related tables |
-|          2 | `feed_records_transformed.csv`        | `feed_records`         | Validated feed records associated with pig batches             |
-|          3 | `vaccination_records_transformed.csv` | `vaccination_records`  | Validated vaccination and due-date records                     |
-|          4 | `expenses_transformed.csv`            | `expenses`             | Validated farm-level and batch-related expense records         |
-|          5 | `feed_summary.csv`                    | `feed_summary`         | Feed-consumption totals grouped by batch and reporting window  |
-|          6 | `expense_summary.csv`                 | `expense_summary`      | Expense totals grouped by batch and reporting window           |
-|          7 | `farm_expense_summary.csv`            | `farm_expense_summary` | Expense totals grouped by expense type and reporting window    |
-
-All seven CSVs must belong to the same approved handover. The bundle must also contain `transformation_metadata.json` and `transformation_log.csv`. The expected detail counts come from transformation metadata, not estimates made during loading.
-
-### 4.3 Validation Procedure
-
-1.  Connect to the configured PostgreSQL database and confirm access to the `prepapig_etl` schema.
-2.  Confirm that the loading account has the required `INSERT`, `UPDATE`, and `SELECT` permissions.
-3.  Confirm that the seven target tables and their required columns exist and match the target data contract.
-4.  Verify that the transformation handover is marked `APPROVED` and includes the pipeline run ID, transformation run ID, batch ID, and reporting window.
-5.  Confirm that all seven transformed files exist in the run-specific output directory and can be read.
-6.  Compare each file’s actual record count with its expected count in the handover metadata.
-7.  Check that each non-null child `batch_id` refers to a valid `pig_batches.id`. Do not reject a null `expenses.batch_id` when it represents an allowed farm-level expense.
-8.  Check batch history to ensure the batch has not already completed successfully and is not currently being loaded.
-9.  Confirm that sufficient PostgreSQL storage is available.
-
-### 4.4 Severity and Decision
-
-| Result    | Meaning                                                                              | Required Action                                                                                         |
-|:----------|:-------------------------------------------------------------------------------------|:--------------------------------------------------------------------------------------------------------|
-| `PASS`    | The validation condition is satisfied                                                | Continue to the next check                                                                              |
-| `WARNING` | A non-critical issue is detected and does not violate a critical loading requirement | Record the warning and request review                                                                   |
-| `FAIL`    | A critical requirement is not satisfied                                              | Stop the load, record the failed check and reason, and notify the responsible developer or project lead |
-
-The batch may proceed only when all critical pre-load checks pass. A failed batch must not write records to the target. Validation results must be traceable through the pipeline run ID, transformation run ID, and batch ID.
-
-------------------------------------------------------------------------
+The loader rejects invalid bundles as a whole. Transformation quarantine must be resolved upstream. A pre-load failure does not authorize partial writes. Required pending checks must be implemented or performed and recorded by an authorized operator before claiming Lab 5 compliance.
 
 ## 5. Post-Load Validation and Reconciliation
 
-Post-load validation is performed after the transformed records have
-been written to PostgreSQL. It confirms that the target data matches the
-approved transformed input and that the load did not lose, duplicate, or
-incorrectly relate records.
+The current loader validates input summary arithmetic and performs transactional writes. `_reconcile_loaded_rows()` reads all persisted columns for the selected run in each of the seven supported tables, compares typed row multisets including canonical JSON source records against the approved bundle, and raises `LoadError` on mismatch before commit. This verifies row counts and values, with database constraints enforcing keys and relationships. Separate SQL aggregate readback is not implemented; matching detail and summary rows together with pre-load arithmetic provides reconciliation. The following criteria cover all ten required tables; the three additional tables and full window validation remain pending.
 
-This stage verifies the loaded data only. It does not perform new data
-cleaning, recalculate business values, or repeat transformation logic.
-Any issue found must be recorded and handled under the load acceptance
-and rollback rules in Section 8 of the Lab 5 documentation.
+| Check name | Target | Purpose | Passing criterion | Severity |
+|---|---|---|---|---|
+| Record reconciliation | Ten required tables (seven implemented) | Account for all received rows | Received = loaded + rejected per table; approved successful run has zero rejected | Critical |
+| Target row count | Each data table | Detect missing/extra rows | Target count for run = approved CSV count | Critical |
+| Key uniqueness | Detail and summary keys in Section 2 | Prevent duplicates | Duplicate groups = 0 | Critical |
+| Referential integrity | Child and batch summary tables | Prevent orphan facts | Non-null references match same-run parent; permitted NULL expenses preserved | Critical |
+| Required fields | All target tables | Confirm completeness | Required-field NULL count = 0 | Critical |
+| Feed reconciliation | `feed_records`, `feed_summary` | Confirm quantity | Input and target sums match exactly by batch and run; summary equals detail sum | Critical |
+| Batch expense reconciliation | `expenses`, `expense_summary` | Confirm assigned expense totals | Input and target sums match by batch/run; summary equals non-null-batch detail sum | Critical |
+| Farm expense reconciliation | `expenses`, `farm_expense_summary` | Confirm unassigned expenses | Input and target sums and record counts match by expense type for NULL-batch rows | Critical |
+| Market-price reconciliation | `market_price_reports` | Verify market evidence | Counts, IDs, price bounds, dates, cache/status and source provenance match approved CSV | Critical; pending |
+| Revenue reconciliation | `batch_revenue_summary` | Verify batch estimates | One row per active batch; eligible revenue bounds match weight × price; references and statuses match approved CSV | Critical; pending |
+| Profit reconciliation | `estimated_profit` | Verify farm estimates | One row; eligible revenue totals, all recorded expenses, profit bounds and margins reconcile; preserve NULL unavailable estimates and independent financial approval | Critical; pending |
+| Window and lineage | Ten required tables | Prevent mixed runs | Run IDs match approved metadata; summary windows match handover | Critical |
+| Error review | Audit and database results | Detect interruptions and constraint failures | No unresolved critical errors; transaction outcome known | Critical |
 
-### 5.1 Post-Load Validation Checklist
+For replacement, `records_loaded` means committed rows for the selected run, not cumulative inserts across retries. On successful replacement, all received rows are inserted and no rows are updated in place. On rollback, zero new rows are committed; previously committed rows may remain and must not be counted as the failed attempt's loaded rows. Transformation-rejected records never received by loading are excluded. Current `row_counts` are calculated from input counts; on SUCCESS the seven supported tables have passed readback and committed, but counts are not separately recorded as readback metrics. Individual inserted/updated/rejected metrics are not currently logged.
 
-  --------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Check Name          Target                            Purpose           Validation Criteria                                                           Severity
-  ------------------- --------------------------------- ----------------- ----------------------------------------------------------------------------- --------------
-  Record              All seven target tables and the   Detect missing or For each file/table:                                                          Critical
-  Reconciliation      approved handover                 unaccounted-for   `records_received = records_inserted + records_updated + records_rejected`;   
-                                                        records           rejected means records the load did not write                                 
+Example manual readback (replace the example ID with the actual approved run; repeat count for all ten required tables once implemented):
 
-  Batch Row Count     Each target table and its         Confirm that the  The number of records written for the batch or summary run matches the        Critical
-                      batch/run scope                   expected records  expected count in the approved handover, accounting for inserts, updates, and 
-                                                        were loaded       rejects                                                                       
+```sql
+SELECT count(*) FROM prepapig_etl.feed_records
+WHERE pipeline_run_id = 'PREPAPIG_EXAMPLE';
 
-  Primary-Key         `id` in `pig_batches`,            Prevent duplicate No duplicate primary-key values exist; each source UUID identifies one target Critical
-  Uniqueness          `feed_records`,                   detail records    record                                                                        
-                      `vaccination_records`, and                                                                                                        
-                      `expenses`                                                                                                                        
+SELECT batch_id, sum(quantity_kg) AS total_feed_kg
+FROM prepapig_etl.feed_records
+WHERE pipeline_run_id = 'PREPAPIG_EXAMPLE'
+GROUP BY batch_id;
 
-  Summary-Key         `feed_summary`,                   Prevent duplicate No duplicate summary key exists for the defined grouping fields, reporting    Critical
-  Uniqueness          `expense_summary`, and            aggregate rows    window, and `run_id`                                                          
-                      `farm_expense_summary`
+SELECT expense_type, count(*) AS record_count, sum(amount) AS total_expense
+FROM prepapig_etl.expenses
+WHERE pipeline_run_id = 'PREPAPIG_EXAMPLE' AND batch_id IS NULL
+GROUP BY expense_type;
+```
 
-  Referential         `feed_records.batch_id`,          Prevent orphan    Every non-null child `batch_id` matches a parent `pig_batches.id`; permitted  Critical
-  Integrity           `vaccination_records.batch_id`,   child records     null farm-level expense batch IDs remain null                                 
-                      and non-null `expenses.batch_id`                                                                                                  
-                      against `pig_batches.id`                                                                                                          
+Compare these results with the approved CSVs and summary tables. These queries are validation only, not new business transformations. They have not been executed against a database. Record PASS/FAIL per check and use Section 8 for acceptance. A current loader `SUCCESS` receipt indicates successful readback and commit for seven supported tables only; it does not establish full ten-table acceptance.
 
-  Required-Field      Required columns in all seven     Confirm that      No required `NOT NULL` column contains a null value; nullable fields remain   Critical
-  Check               target tables                     required values   subject to the target schema rules                                            
-                                                        were not lost                                                                                   
-                                                        during loading                                                                                  
-
-  Detail-to-Summary   `feed_summary`,                   Confirm that the  Loaded summary row counts and values match the corresponding approved         Critical
-  Reconciliation      `expense_summary`, and            summary outputs   transformed summary files for the same reporting window and run               
-                      `farm_expense_summary`            were loaded
-                                                        accurately                                                                                      
-
-  Load Error Review   Load execution logs and     Identify failed   Every failed or rejected record is counted and has a recorded reason; no      Critical
-rejected-record output writes,           unresolved critical database error remains                                  constraint                                                                                      
- violations, or                                                                interruptions                                                                                   
-  --------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-### 5.2 Reconciliation Rules
-
-**Record-count reconciliation**
-
-For each target table, use:
-
-`Records Received = Records Inserted + Records Updated + Records Rejected`
-
--   **Records received** are the rows supplied by the approved
-    transformed file.
--   **Records inserted** are new rows written to the target.
--   **Records updated** are existing rows changed through the configured
-    upsert.
--   **Records rejected** are rows received by the load but not written
-    because of a load or target constraint failure.
-
-Records already removed during the transformation stage are not included
-in `records_rejected`, because they were not handed over to the load
-stage.
-
-**Detail-table checks**
-
--   Confirm that the loaded UUID values match the source UUIDs in the
-    transformed files.
--   Confirm that each detail table's target records correspond to the
-    batch being processed.
--   Confirm that primary keys are unique and required columns satisfy
-    target constraints.
-
-**Summary-table checks**
-
--   Compare each loaded summary with its corresponding approved summary
-    file.
--   Preserve the grouping fields, `window_start`, `window_end`, and
-    `run_id` used by the summary design.
--   Do not combine records from different reporting windows or runs.
-
-### 5.3 Post-Load Decision
-
-  -----------------------------------------------------------------------
-  Result                  Condition               Required Action
-  ----------------------- ----------------------- -----------------------
-  `PASS`                  All critical checks     Report successful
-                          pass and record counts  validation and continue
-                          and summary values      to the acceptance
-                          reconcile               decision
-
-  `WARNING`               A non-critical issue is Record the warning and
-                          found without a         hold publication for
-                          critical data-integrity review
-                          failure                 
-
-  `FAIL`                  A critical count, key,  Record the failure and
-                          relationship,           follow Section 8
-                          required-field,         rollback, rejection,
-                          summary, or database    and recovery rules
-                          check fails             
-  -----------------------------------------------------------------------
-
-All results must be recorded against the pipeline run ID, transformation
-run ID, batch ID, and affected target table.
-
-------------------------------------------------------------------------
 ## 6. Load Metadata and Log Specification
 
-The PrepAPig load process requires metadata and logs for each batch
-execution. These records make it possible to monitor the load,
-troubleshoot errors, audit processing, trace target data to its approved
-transformation output, and recover a failed batch.
+### 6.1 Required metadata fields
 
-### 6.1 Required Metadata Fields
+Examples below are illustrative formats, not actual execution results.
 
-  ------------------------------------------------------------------------------
-  Field Name                Purpose                 Example Value / Format
-  ------------------------- ----------------------- ----------------------------
-  `run_id`                  Unique identifier for   `LOAD_20261115_0400`
-                            the load pipeline       
-                            execution               
+| Field | Purpose | Example / format | Current status |
+|---|---|---|---|
+| `pipeline_run_id` | ETL batch lineage/replacement scope | `PREPAPIG_EXAMPLE` | Local and database |
+| `transformation_run_id` | Linked transformation | `TRN_EXAMPLE` | Local and database |
+| `load_run_id` | Unique attempt | `LOAD_20261115_040002_ab12cd34` | Local and database |
+| ETL `batch_id` | Batch identity | Same as pipeline run ID under proposed mapping | No separate field |
+| `window_start`, `window_end` | Batch date range | ISO-8601 timestamps | Transformation metadata/summary CSV; not load audit |
+| `table_name` | Identify target | `feed_records` | Keys in `row_counts`; no separate per-table record |
+| `load_type` | Identify write strategy | `RUN_SCOPED_REPLACEMENT` | Not logged |
+| `started_at`, `ended_at` | Attempt timestamps | UTC ISO-8601 | Local and database |
+| `load_status` / database `status` | Attempt result | `SUCCESS` / `FAILED` | Implemented |
+| `row_counts` | Received rows per data table | `{"feed_records": 195}` | Seven supported files only; extend to all ten |
+| `financial_approval_status` | Independent financial publication gate | `APPROVED` / `NOT_APPROVED` | Present in transformation metadata; not recorded by loader |
+| `records_inserted` | Committed inserted rows | `195` | Not separately logged |
+| `records_updated` | In-place updated rows | `0` for replacement | Not separately logged |
+| `records_rejected` / failed | Received rows not committed by attempt | `0` for successful attempt | Not separately logged |
+| `pre_load_result` | Validation outcome | `PASS` / `FAIL` | No separate field |
+| `post_load_result` | Readback outcome | `PASS` / `FAIL` | Readback implemented; no separate audit field |
+| `error_message` | Failure explanation | Sanitized text or empty string | Implemented |
+| `error_code` | Structured failure code | SQLSTATE or application code | Not separately logged |
+| `duration_seconds` | Elapsed load time | End minus start | Derivable; not separately logged |
+| `load_code_version` | Trace code version | Git commit or release tag | Not logged; no verified version |
+| `bundle_dir` | Input location | Run-specific path | Local audit only |
 
-  `transformation_run_id`   Links the load to the   `TRN_20261115_0300`
-                            transformation          
-                            execution that produced 
-                            the files               
+### 6.2 Storage and status
 
-  `batch_id`                Identifies the batch    `BATCH_20261114`
-                            being processed         
+Local JSON audit: `data/logs/load/audit/<load_run_id>.json`, relative to the working directory by default; override with `PIPELINE_LOAD_LOG_DIR`. Database audit: `prepapig_etl.load_runs`, requires application of supplied migration. The local audit uses a temporary file and atomic replacement. A success audit row is written within the data transaction. If local audit writing fails after commit, a warning is printed and the database success record remains. Failure auditing is best effort; database failure records are attempted only when a destination and known pipeline ID are available. A failed bundle inspection can leave IDs `unknown` and counts empty.
 
-  `batch_window`            Identifies the          `2026-11-14 to 2026-11-14`
-                            reporting date range    
-                            covered by the batch    
+Scheduler audit: `<data-dir>/logs/scheduler/runs.jsonl`, override `PREPAPIG_SCHEDULER_LOG`. It records scheduler ID, mode, stage results, failure stage, linked run IDs, retry reference, timestamps and sanitized error. It is separate from load audit.
 
-  `table_name`              Identifies the          `feed_records`
-                            PostgreSQL target table 
-                            being loaded            
+### 6.3 Monitoring, troubleshooting, auditing, lineage and recovery
 
-  `load_type`               Identifies the loading  `INCREMENTAL`
-                            method used             
-
-  `load_start_ts`           Records when the table  `2026-11-15 04:00:02`
-                            or batch load starts    
-
-  `load_end_ts`             Records when the table  `2026-11-15 04:03:41`
-                            or batch load ends      
-
-  `load_duration_sec`       Measures the time taken `219`
-                            by the load             
-
-  `status`                  Records the final       `SUCCESS`, `WARNING`, or
-                            result of the load      `FAILED`
-
-  `records_received`        Number of rows received `250`
-                            from the approved       
-                            transformed input       
-
-  `records_inserted`        Number of new rows      `230`
-                            inserted into the       
-                            target                  
-
-  `records_updated`         Number of existing rows `20`
-                            updated through upsert  
-
-  `records_rejected`        Number of received rows `0`
-                            that were not written   
-
-  `pre_load_result`         Outcome of the pre-load `PASS`
-                            validation checks       
-
-  `post_load_result`        Outcome of the          `PASS`
-                            post-load validation    
-                            checks                  
-
-  `error_code`              Identifies a database   `NULL`
-                            or load error, if       
-                            applicable              
-
-  `error_message`           Describes the error, if `NULL`
-                            applicable              
-
-  `load_code_version`       Identifies the version  `v1.0.0`
-                            of the Python loading   
-                            code                    
-  ------------------------------------------------------------------------------
-
-*The example values are illustrative. Actual IDs, timestamps, counts,
-statuses, errors, and code versions must be taken from the real
-execution. The current Data Load specification identifies the Python
-module as `pipeline.load` but does not state a deployed version number.*
-
-### 6.2 Example Load Log Record
-
-The following is an example of one table's load record. Equivalent
-records should be maintained for each target table or at the batch level
-with table-level counts available.
-
-  Metadata                Example Recorded Value
-  ----------------------- ----------------------------
-  Pipeline Run ID         `LOAD_20261115_0400`
-  Transformation Run ID   `TRN_20261115_0300`
-  Batch ID                `BATCH_20261114`
-  Batch Window            `2026-11-14 to 2026-11-14`
-  Target Table            `feed_records`
-  Load Type               `INCREMENTAL`
-  Load Start              `2026-11-15 04:00:02`
-  Load End                `2026-11-15 04:03:41`
-  Load Duration           `219 seconds`
-  Records Received        `250`
-  Records Inserted        `230`
-  Records Updated         `20`
-  Records Rejected        `0`
-  Pre-Load Result         `PASS`
-  Post-Load Result        `PASS`
-  Final Status            `SUCCESS`
-  Error Code / Message    `NULL`
-  Load Code Version       `v1.0.0`
-
-### 6.3 Log Status Definitions
-
-  -----------------------------------------------------------------------
-  Status                  Meaning                 Action
-  ----------------------- ----------------------- -----------------------
-  `SUCCESS`               All required writes and Record completion and
-                          critical validation     allow the batch to
-                          checks completed        proceed to the
-                          successfully            acceptance and handover
-                                                  step
-
-  `WARNING`               A non-critical issue    Record the warning and
-                          requires attention      hold publication for
-                                                  review
-
-  `FAILED`                A critical error        Record the error, roll
-                          prevented successful    back uncommitted work,
-                          loading or validation   and stop the batch
-  -----------------------------------------------------------------------
-
-### 6.4 How Metadata and Logs Are Used
-
-  ------------------------------------------------------------------------
-  Purpose                             Use in PrepAPig
-  ----------------------------------- ------------------------------------
-  Monitoring                          Track batch status, target table,
-                                      load duration, and
-                                      received/inserted/updated/rejected
-                                      counts
-
-  Troubleshooting                     Identify the failed table, error
-                                      code, error message, and validation
-                                      check associated with a problem
-
-  Auditing                            Review when a batch was processed,
-                                      which approved handover was used,
-                                      and what result was recorded
-
-  Data lineage                        Trace target data through `run_id`,
-                                      `transformation_run_id`, `batch_id`,
-                                      and `batch_window`
-
-  Recovery                            Identify an incomplete or failed
-                                      batch and determine which approved
-                                      handover and run need to be retried
-
-  Reconciliation                      Compare received, inserted, updated,
-                                      and rejected counts and verify the
-                                      loaded summaries against the
-                                      transformed summary files
-  ------------------------------------------------------------------------
-
-Logs must not contain database passwords, API keys, or connection
-secrets. Credentials remain in protected environment variables or the
-approved secrets-management mechanism described in the current Data Load
-design.
+Use timestamps and statuses to monitor execution, error messages and failed stage to troubleshoot, attempt IDs and row counts to audit, pipeline/transformation IDs and bundle path to trace lineage, and the approved bundle to recover a failed load. Compare audit receipts with database readback before publishing reports. Error sanitization redacts common credential patterns and limits message length; operators must still protect logs and avoid exposing connection strings. The loader does not implement load-level WARNING or MANUAL REVIEW statuses.
 
 ## 7. Log Retention, Rejected Data, and Access
 
