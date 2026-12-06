@@ -142,126 +142,44 @@ The following columns are derived from `transform.py` and `business_rules.py`. T
 The replacement/match scope for all seven tables is `pipeline_run_id`. No SCD Type 2 history columns are used. Different runs can preserve separate copies of the same source ID; reports must select appropriate runs rather than sum overlapping copies indiscriminately.
 
 
-### 3. Load Strategy and Rules
 
-#### 3.1 Load Type and Write Logic
+## 3. Load Strategy and Rules
 
-The load uses incremental processing. It writes new records and updates
-existing records when the same source identifier is received again.
+### 3.1 Load type and write logic
 
-  ---------------------------------------------------------------------------------------
-  Target table             Load type      Write logic    Match key         Handling on
-                                                                           failure
-  ------------------------ -------------- -------------- ----------------- --------------
-  `pig_batches`            Incremental    Upsert         `id`              Roll back the
-                                                                           batch and stop
+| Table | Load type | Write logic | Replacement scope |
+|---|---|---|---|
+| `pig_batches` | Run-scoped incremental accumulation | Delete selected run, insert approved rows | `pipeline_run_id` |
+| `feed_records` | Same | Delete and insert | `pipeline_run_id` |
+| `vaccination_records` | Same | Delete and insert | `pipeline_run_id` |
+| `expenses` | Same | Delete and insert | `pipeline_run_id` |
+| `feed_summary` | Same | Delete and insert | `pipeline_run_id` |
+| `expense_summary` | Same | Delete and insert | `pipeline_run_id` |
+| `farm_expense_summary` | Same | Delete and insert | `pipeline_run_id` |
+| `market_price_reports` | Proposed run-scoped replacement | Delete and insert — pending | `pipeline_run_id` |
+| `batch_revenue_summary` | Proposed run-scoped replacement | Delete and insert — pending | `pipeline_run_id` |
+| `estimated_profit` | Proposed run-scoped replacement | Delete and insert — pending | `pipeline_run_id` |
+| `load_runs` | Incremental audit | Insert attempt record | New `load_run_id` |
 
-  `feed_records`           Incremental    Upsert         `id`              Roll back the
-                                                                           batch and stop
+This is a full replacement of one run's contents, not a full database refresh and not source-ID upsert. Other runs are preserved.
 
-  `vaccination_records`    Incremental    Upsert         `id`              Roll back the
-                                                                           batch and stop
+### 3.2 Changing, deleted and late-arriving data
 
-  `expenses`               Incremental    Upsert         `id`              Roll back the
-                                                                           batch and stop
+A rerun replaces the selected run's previous records, including records no longer present in its approved replacement. No global source deletion propagation, inactive-record filtering or SCD Type 1/2 mechanism is implemented. Source status fields are preserved where supplied. Late-arriving records may be loaded only as part of an approved transformation bundle. Missing required headers, malformed values or invalid relationships cause failure; unexpected extra CSV fields may be preserved in `source_record`. No schema-version compatibility check is implemented.
 
-  `feed_summary`           Incremental by Upsert         `batch_id`,       Roll back the
-                           run/window                    `window_start`,   batch and stop
-                                                         `window_end`,     
-                                                         `run_id`          
+### 3.3 Dependencies and load order
 
-  `expense_summary`        Incremental by Upsert         `batch_id`,       Roll back the
-                           run/window                    `window_start`,   batch and stop
-                                                         `window_end`,     
-                                                         `run_id`          
+Delete in actual order: `feed_records`, `vaccination_records`, `expenses`, `feed_summary`, `expense_summary`, `farm_expense_summary`, then `pig_batches`. Insert in the order in Section 1.4. Every non-null detail batch reference must exist in the incoming run's pig batch CSV; a parent in another run is insufficient. No unknown or substitute parent is created. NULL expense batch IDs remain NULL. Incremental extraction must supply required parent records through the approved handover; otherwise loading fails.
 
-  `farm_expense_summary`   Incremental by Upsert         `expense_type`,   Roll back the
-                           run/window                    `window_start`,   batch and stop
-                                                         `window_end`,     
-                                                         `run_id`          
-  ---------------------------------------------------------------------------------------
+For the expanded scope, delete financial estimates before their market-price and batch parents; insert market reports before financial estimates, and batch revenue before estimated profit. Include all ten tables in one transaction; this extension is pending.
 
-The upsert operation inserts a row when its match key does not exist and
-updates the existing row when the same key is already present. This
-prevents duplicate detail records when a batch is rerun.
+### 3.4 Transaction and rollback
 
-#### 3.2 Handling of Changing, Deleted, and Late-Arriving Data
+`load_approved_bundle()` uses `conn.transaction()` for deletion, insertion and the success audit row. An exception before commit rolls back the transaction, preserving previously committed records for that run. Failure is recorded locally and, when possible, in a separate database transaction. The success transaction includes post-insert readback checks (Section 5) before the success audit and commit.
 
-The detail tables use overwrite behavior for an existing record with the
-same UUID. This is equivalent to SCD Type 1 behavior: the latest
-approved values replace the existing values. Historical versions are not
-maintained in this design.
+### 3.5 Rerun and idempotency
 
-Deleted or inactive source records are not automatically removed from
-the target. A deletion or inactive-record rule must be explicitly
-defined before the load process changes or removes existing target
-records.
-
-Late-arriving records are accepted when they are included in a valid,
-approved transformed handover and pass the required key and relationship
-checks. Records that fail those checks are rejected and recorded for
-review.
-
-If the transformed handover has a missing or incompatible column,
-unexpected data type, or schema version that does not match the target,
-the batch is held or rejected. The load does not guess missing values or
-change the transformed data to make it fit.
-
-#### 3.3 Load Order and Dependencies
-
-The load order follows the parent-child relationships:
-
-1.  Load `pig_batches`.
-2.  Load `feed_records`.
-3.  Load `vaccination_records`.
-4.  Load `expenses`.
-5.  Load `feed_summary`.
-6.  Load `expense_summary`.
-7.  Load `farm_expense_summary`.
-
-The parent table must be available before child records that reference
-it are loaded. Child records with an unmatched non-null `batch_id` are
-rejected or quarantined for investigation. The load must not assign an
-unrelated batch ID or create a substitute parent record.
-
-Summary tables are loaded after the detail records so that their values
-can be reconciled against the corresponding detail data.
-
-#### 3.4 Transaction and Rollback Handling
-
-A complete batch should be loaded within a database transaction. The
-process performs the required writes and validation checks before
-committing the transaction.
-
-If a critical error occurs during the load, the transaction is rolled
-back. This prevents a partially loaded batch from being treated as
-complete. The failure reason and affected table are recorded in the load
-log.
-
-A batch is marked successful only after the writes and required
-post-load checks have completed. If the database or process fails before
-the commit, the batch must be safely rerun using the same batch and run
-identifiers.
-
-#### 3.5 Rerun and Idempotency
-
-The load must be idempotent. Running the same approved batch more than
-once must not create duplicate detail rows or inflate summary totals.
-
-Idempotency is maintained by:
-
--   Checking the batch ID and load status before starting.
--   Using source UUIDs as match keys for detail tables.
--   Using the defined grouping fields, reporting window, and run ID as
-    summary match keys.
--   Using upsert logic rather than unconditional inserts.
--   Recording each batch's load status and record counts.
--   Rolling back incomplete transactions before a retry.
-
-A rerun must use the same approved transformed handover unless a
-corrected transformation run has been produced and approved. The load
-stage must not silently replace the input with newly extracted or newly
-transformed data.
+Sequential reruns of the same approved run replace its data instead of appending it; audit attempts remain distinct. A direct load retry uses the same approved bundle. The scheduler retry command reuses the approved extraction run and reruns transformation and loading; this is orchestration outside the load stage, not re-transformation inside the loader. No automatic retry/backoff exists. `_lock_pipeline_run()` acquires `pg_advisory_xact_lock` using the schema namespace and pipeline run ID, serializing cooperating writers for the same run across connections. It does not prevent unrelated writers that bypass the lock; no lock timeout is configured here.
 
 ## 4. Pre-Load Validation Checks
 
