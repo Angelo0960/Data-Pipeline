@@ -17,7 +17,7 @@ from typing import Any
 from ..transformation.business_rules import BATCH_REVENUE_COLUMNS, ESTIMATED_PROFIT_COLUMNS, SOURCE_EXPENSE_CURRENCY
 from .policy import LoadPolicy, check_duration, check_storage_capacity, load_policy
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MIGRATION_DIR = Path(__file__).resolve().parent / "migrations"
+MIGRATION_DIR = Path(__file__).resolve().parents[1] / "migrations"
 MIGRATION_PATH = MIGRATION_DIR / "001_pipeline_load.sql"
 MIGRATION_PATHS = tuple(sorted(MIGRATION_DIR.glob("*.sql")))
 REQUIRED_OUTPUTS = (
@@ -106,7 +106,7 @@ LOAD_RUN_COLUMNS = frozenset((
     "load_run_id", "pipeline_run_id", "transformation_run_id", "status",
     "started_at", "ended_at", "row_counts", "error_message", "window_start", "window_end",
     "load_type", "financial_approval_status", "publication_status", "batch_ids", "records_received", "records_inserted",
-    "records_updated", "records_rejected", "pre_load_result", "post_load_result", "error_code",
+    "records_updated", "records_rejected", "record_classification", "pre_load_result", "post_load_result", "error_code",
     "duration_seconds", "load_code_version", "operational_policy_status",
 ))
 LOAD_RUN_COLUMN_ORDER = tuple(sorted(LOAD_RUN_COLUMNS))
@@ -137,7 +137,7 @@ REQUIRED_NOT_NULL: dict[str, frozenset[str]] = {
     "load_runs": frozenset({
         "load_run_id", "pipeline_run_id", "transformation_run_id", "status", "started_at", "row_counts",
         "error_message", "load_type", "financial_approval_status", "publication_status", "batch_ids",
-        "records_received", "records_inserted", "records_updated", "records_rejected", "pre_load_result",
+        "records_received", "records_inserted", "records_updated", "records_rejected", "record_classification", "pre_load_result",
         "post_load_result", "load_code_version", "operational_policy_status",
     }),
 }
@@ -152,6 +152,18 @@ DATA_TARGET_COLUMNS: dict[str, tuple[str, ...]] = {
     "market_price_reports": MARKET_PRICE_TARGET_COLUMNS,
     "batch_revenue_summary": BATCH_REVENUE_TARGET_COLUMNS,
     "estimated_profit": ESTIMATED_PROFIT_TARGET_COLUMNS,
+}
+DATASET_IDENTITY_COLUMNS: dict[str, tuple[str, ...]] = {
+    "pig_batches": ("pipeline_run_id", "id"),
+    "feed_records": ("pipeline_run_id", "id"),
+    "vaccination_records": ("pipeline_run_id", "id"),
+    "expenses": ("pipeline_run_id", "id"),
+    "market_price_reports": ("pipeline_run_id", "id"),
+    "feed_summary": ("pipeline_run_id", "batch_id", "window_start", "window_end"),
+    "expense_summary": ("pipeline_run_id", "batch_id", "window_start", "window_end"),
+    "farm_expense_summary": ("pipeline_run_id", "expense_type", "window_start", "window_end"),
+    "batch_revenue_summary": ("pipeline_run_id", "batch_id"),
+    "estimated_profit": ("pipeline_run_id",),
 }
 INSERT_ORDER = (
     "pig_batches", "market_price_reports", "feed_records", "vaccination_records", "expenses",
@@ -176,7 +188,7 @@ EXPECTED_INDEXES = frozenset({
     "batch_revenue_summary_run_idx",
 })
 _UUID_FIELDS = frozenset({"id", "batch_id", "market_price_report_id"})
-_JSON_FIELDS = frozenset({"source_record", "row_counts", "batch_ids", "records_received", "records_inserted", "records_updated", "records_rejected"})
+_JSON_FIELDS = frozenset({"source_record", "row_counts", "batch_ids", "records_received", "records_inserted", "records_updated", "records_rejected", "record_classification"})
 _DATE_FIELDS = frozenset({
     "date_acquired", "feeding_date", "vaccination_date", "next_due_date", "expense_date",
     "reported_date", "market_price_report_date", "expense_observed_start_date",
