@@ -2,11 +2,13 @@
 
 ## Objective
 
-The objective of Stage 3 is to load approved transformed PrepAPig data into a separate PostgreSQL reporting database and ensure completeness, accuracy, traceability and availability for reporting, dashboards and analysis. The pipeline is batch-only; streaming, micro-batch and real-time loading are excluded.
+The Loading stage accepts only a validated, approved transformation handover. It uses the destination Pipeline Supabase project's HTTPS REST endpoint and a backend-only API key. Python validates and serializes the complete ten-dataset bundle, then calls one database-side RPC. The RPC performs schema/policy checks, run-scoped replacement, insertion, and persisted-row reconciliation within a single PostgreSQL transaction. Normal loading does not use Psycopg, a PostgreSQL DSN, database password, or pooler hostname.
+
+The SQL functions are not installed by the loader. Apply and verify the versioned migrations manually as described in the current-implementation section below. This repository has not been connected to the live destination and no migration or load has been executed there.
 
 This specification follows Lab 5. **Implemented** means behavior present in the supplied source code, not a successful deployment test. **Required / pending** identifies a Lab 5 control not implemented or not verifiable in the supplied repository. Proposed operational policies require team approval. No database execution results are claimed.
 
-## 1. Load Source and Target Specification
+> **Document status:** Earlier sections describe target requirements and historical design. For operational setup, commands, and currently implemented behavior, use the current implementation and deployment guide in the final section; it supersedes earlier references to direct PostgreSQL client loading.
 
 ### 1.1 Load input
 
@@ -293,15 +295,9 @@ Use timestamps and statuses to monitor execution, error messages and failed stag
 
 ## 7. Log Retention, Rejected Data, and Access
 
-The following are proposed manual operational policies requiring approval; no automated retention, archive, cleanup or backup mechanism is present in the loader.
+### Historical Direct-PostgreSQL Implementation Note — Superseded
 
-| Item | Location | Proposed retention / justification |
-|---|---|---|
-| Local load audit | `data/logs/load/audit/` or configured override | 90 days minimum for troubleshooting |
-| Scheduler audit | Configured JSONL path in Section 6 | 90 days minimum for operational monitoring |
-| Database load ledger | `prepapig_etl.load_runs` | One year minimum for lineage and audit |
-| Rejected load bundle | Original transformed run directory and associated failure audit | 90 days minimum or until issue resolved, whichever is later; no individual rejected-row output exists |
-| Backups | Authorized destination backup storage, not configured in archive | According to approved DBA recovery policy |
+The following paragraphs are retained for project-history context only. Their Psycopg/DSN instructions and status are stale and must not be used; Section 10 below describes the current REST/RPC implementation. No live destination operation is verified.
 
 The entire failed bundle is retained for investigation; do not silently discard or automatically reload rejected records. Transformation quarantine is managed upstream and is not a load-generated rejected-row file.
 
@@ -313,67 +309,189 @@ The entire failed bundle is retained for investigation; do not silently discard 
 | Project lead | Audit and review results | Approval and escalation records | Approves retention-based deletion |
 | Downstream reporting users | Approved reporting data only | None | None |
 
-These roles are policy roles, not verified database grants. Archive logs in protected storage after active retention if no investigation is open. Preserve IDs, timestamps and error details. Authorized maintenance personnel may delete only after retention expires and project lead/DBA approval; document deletion. Never delete data needed for troubleshooting, audit or recovery. Before major loads, the DBA should take and verify a backup or snapshot if supported; no automatic backup or restore is implemented. Normal failure recovery uses transaction rollback, not database restore.
+- The active entry point is `pipeline/load.py` (`python -m pipeline.load`), backed by the modular package under `pipeline/loading/`; migration assets are under `pipeline/loading/migrations/`, and the PostgreSQL driver is declared in `requirements.txt`. `pipeline.transformation.orchestrate` automatically calls the loader for approved bundles by default; `--no-load` skips database writes. The destination must be verified and migrated before use. No live PostgreSQL load is verified.
+- The bundle directory is `pipeline/data/transformed/<pipeline_run_id>/`. It requires ten CSV outputs: the four operational detail files, `market_price_reports_transformed.csv`, `feed_summary.csv`, `expense_summary.csv`, `farm_expense_summary.csv`, `batch_revenue_summary.csv`, and `estimated_profit.csv`, plus transformation metadata and log files.
+- The loader requires matching run IDs, a `PASS` / `APPROVED` handover, zero quarantined rows, all ten required CSV outputs, and matching detail counts when accepted counts are supplied in metadata. It validates detail IDs and references, summary arithmetic, and publication policy before database writes.
+- The loader persists the four operational detail tables and six additional data tables for market prices, feed/expense/farm-expense summaries, batch revenue, and estimated profit. Quality reports and quarantine/audit files remain in the bundle; they are not destination tables.
+- The target contract covers ten run-scoped data tables plus the `load_runs` ledger. Farm-level expenses retain a NULL `batch_id` and are summarized separately. The loader writes `pipeline_run_id`, `transformation_run_id`, typed columns, and original CSV rows in `source_record` JSONB. Migration definitions are present but have not been applied or verified against a live database.
 
 ------------------------------------------------------------------------
 
-## 8. Load Acceptance, Rollback, and Completion Rules
+- `pipeline_run_id` is the loader's replacement scope; `transformation_run_id` identifies the transformation. The loader does not consume a separate `batch_id` or validate a batch reporting window from metadata. Add those fields through the handover, loader, and audit schema only if required by the final project contract.
+- The loader replaces rows for the selected `pipeline_run_id` in one transaction: it deletes that run's summaries and detail rows, then inserts the parent batches, child details, and summaries. Other run IDs are untouched. This is not source-ID upsert behavior. A transaction failure rolls back the replacement and preserves the previously committed rows for that run.
+- The loader rejects an invalid bundle as a whole; it does not write individual rejected rows or maintain row-level inserted, updated, and rejected counts. The `records_received = records_inserted + records_updated + records_rejected` equation must not be presented as an implemented row-level reconciliation.
+- Retries are not automatic inside the loader; use the documented retry command after correcting the cause and revalidating the saved approved extraction. The loader acquires a transaction-scoped lock for same-run replacement.
 
 ### 8.1 Decision rules
 
-| Validation condition | Acceptance decision | Pipeline action | Decision type / responsible role | Current status |
-|---|---|---|---|---|
-| Approved bundle, transaction committed, all required target readback checks pass | APPROVED | Publish verified run for reporting | Automatic target design / ETL pipeline | Commit, readback and SUCCESS implemented for seven tables; full-scope publication gate pending |
-| Non-critical operational warning or missing verification evidence | MANUAL REVIEW | Hold publication; investigate and document resolution | Manual / ETL administrator | Proposed policy; no load review state implemented |
-| Invalid or unapproved bundle | REJECTED | Stop without target data writes; retain failure audit | Automatic / loader | Implemented as FAILED |
-| Database or insertion failure | FAILED | Roll back uncommitted changes; stop; audit failure | Automatic / loader | Implemented |
-| Post-insert critical mismatch | REJECTED | Roll back before commit; investigate | Automatic target design / ETL pipeline | Implemented for seven supported tables |
-| Review resolved and all checks pass | APPROVED | Authorize downstream use | Manual / ETL administrator | Proposed policy |
+The loader performs full-bundle validation and target preflight, including required tables/columns, types, constraints/indexes, and table-specific privileges. Same-run replacement is transaction-locked; persistence uses a transaction and verifies stored rows against the input. Mocked tests cover these paths, but they do not prove the real database schema or network behavior. No live database connection or load has been verified.
 
 ### 8.2 Retry and notification
 
-Automatic retries: **0**. Automatic waiting interval: not applicable. Manual retry count and wait time are not enforced in source. Proposed operational policy: at most three manual retries per incident, with at least five minutes between transient-failure attempts; retry only after the cause is corrected and the original handover remains approved. Escalate unresolved failures to the project lead. This policy is not automated.
+Each attempt has a `load_run_id` and records the pipeline/transformation run IDs, `SUCCESS` / `FAILED`, timestamps, per-table received/inserted/updated/rejected counts, batch IDs, pre/post-load results, duration, publication status, and sanitized errors. The local JSON audit defaults to `data/logs/load/audit/` and can be redirected with `PIPELINE_LOAD_LOG_DIR`; the database ledger is written to `prepapig_etl.load_runs` when its migration is applied. `APPROVED` is the transformation handover decision, while load status and financial publication status are recorded separately.
 
 For a load-only failure, rerun the direct loader on the same approved bundle. The scheduler's `npm run retry -- <pipeline_run_id>` validates the original extraction audit and reruns downstream stages without re-extracting. The entry point is now present; successful retry requires configured dependencies, database and approved bundle. A failed extraction is not eligible for that downstream retry.
 
 The current notification mechanism is console output and audit records, not email or messaging. Proposed manual procedure: ETL administrator monitors the audit, informs the responsible developer or DBA of failed stage, run ID and sanitized error, and escalates unresolved incidents to the project lead. After verified acceptance, the administrator informs downstream report/dashboard users through the team's designated communication channel, including run ID, reporting window, completion time and validated counts. The channel is not configured in the repository.
 
-### 8.3 Validation summary and completion handover
+Before describing Stage 3 as live-verified:
 
-| Target | Required completion evidence | Current evidence in supplied archive |
-|---|---|---|
-| `pig_batches` | Count, unique key, required fields | Input checks and transactional typed-row readback implemented; live execution unverified |
-| `feed_records` | Count, key, parent and quantity totals | Input checks and transactional typed-row readback implemented; live execution unverified |
-| `vaccination_records` | Count, key, parent and required fields | Input checks and transactional typed-row readback implemented; live execution unverified |
-| `expenses` | Count, key, parent/NULL and amount totals | Input checks and transactional typed-row readback implemented; live execution unverified |
-| `feed_summary` | Count, key and feed reconciliation | Pre-load arithmetic and transactional typed-row readback implemented; live execution unverified |
-| `expense_summary` | Count, key and expense reconciliation | Pre-load arithmetic and transactional typed-row readback implemented; live execution unverified |
-| `farm_expense_summary` | Count, category and farm expense reconciliation | Pre-load arithmetic and transactional typed-row readback implemented; live execution unverified |
-| `market_price_reports` | Count, unique ID, price evidence and provenance | Not loaded |
-| `batch_revenue_summary` | Active batch coverage, revenue bounds, market references | Not loaded |
-| `estimated_profit` | Single row, revenue/expense/profit/margin reconciliation and financial approval | Not loaded |
-| Overall | Committed run, readback PASS, traceable audit and publication approval | Not verified; no live load evidence |
+1. Confirm the configured destination is the intended separate PostgreSQL database and that the operational publication policy is approved.
+2. Apply the migrations only to a disposable/local destination first; verify the ten run-scoped data tables, `load_runs`, constraints, indexes, and privileges.
+3. Run the guarded integration tests against a separate disposable PostgreSQL database, covering successful load, same-run replacement, isolation, rollback, and readback reconciliation.
+4. Record actual test and load results only after executing those checks. A mocked test or corrected document does not prove live database behavior; dashboard, presentation, team-role, and issue-to-commit evidence are separate final-project deliverables.
 
-Report final status, linked run IDs, reporting window, received and verified committed counts, failed/rejected counts, validation results and completion timestamp. The current loader returns a JSON success receipt with input row counts and identifiers; the scheduler verifies the receipt. No downstream publication or notification gate is implemented. A receipt verifies the supported scope only, not full Lab 5 acceptance. Full-scope completion requires all ten tables to be loaded and reconciled. Financial estimates must not be published as approved unless independent financial approval is verified; transformation approval alone is insufficient.
+## 9. Historical PostgreSQL Load Problems and Mitigation
 
-## 9. Common Load Problems and Mitigation
+The following is a legacy requirements table, not current operating guidance. Use Section 10 for the current Supabase REST/RPC process.
 
-| Problem | Possible cause | Impact | Mitigation |
+| Problem | Possible Cause | Impact | Mitigation |
 |---|---|---|---|
-| Loader cannot start | Dependencies not installed or incorrect invocation | Scheduled chain stops | Install supplied requirements and invoke `python -m pipeline.load` |
-| Destination not initialized | Migration not applied or schema incomplete | Load fails before or during writes | Apply supplied migration to a disposable PostgreSQL destination before deployment |
-| Duplicate or inflated totals | Overlapping runs or concurrent writers | Incorrect reporting or conflicting replacements | Run-scoped replacement and same-run advisory lock; filter reports by intended run/window |
-| Foreign key violation | Child references parent absent from same run | Bundle rejected or transaction fails | Ensure approved handover includes required parent; never invent parent IDs |
-| Invalid data type | Malformed UUID, decimal, date or timestamp | Load fails and rolls back | Correct upstream data and approve replacement handover |
-| Partial load or interruption | Connection loss or process failure | Attempt fails; prior committed run may remain | Transaction rollback, inspect audit and retry approved bundle |
-| Storage exhaustion or locking | Insufficient capacity or competing transactions | Slow or failed load | DBA capacity and lock prechecks; approved off-peak schedule; implement measurable storage guard |
-| Incorrect summary totals | Missing details, duplicate summary keys or mismatched windows | Misleading reports | Validate input totals and use implemented target readback; add complete duplicate/window checks |
-| Audit unavailable | Disk permission or database failure | Incomplete traceability | Protect both audit destinations, inspect console warnings, reconcile audit with target before publication |
-| Missing financial outputs in destination | Loader supports only seven files | Market evidence and financial reports unavailable | Extend migration, input validation, transaction writes, audit and readback to all ten files; preserve independent financial approval |
-| Slow load | Large bundle and repeated inserts | Delayed reporting | Monitor duration, verify indexes, benchmark `executemany` and set a completion SLA |
+| Duplicate records after rerunning a batch | The same batch is loaded more than once without checking existing records | Duplicate pig, feed, vaccination, or expense records may affect reporting totals | Check the batch ID and existing primary keys before loading. Use upsert logic or batch-based replacement to prevent duplicate records |
+| Foreign key violation | A child record references a `batch_id` that does not exist in `pig_batches` | The database rejects the affected records or transaction | Load `pig_batches` before child tables. Validate foreign key references before inserting child records |
+| Data type or constraint violation | The incoming data does not match the PostgreSQL column type or required constraints | Records may be rejected and the batch may fail | Validate the incoming schema against the target tables before loading. Record rejected rows and their corresponding error messages |
+| Partial load after interruption | The database connection is lost or the loading process stops before all tables are completed | Some tables may contain incomplete data, resulting in inconsistent reports | Use database transactions for the batch load. Roll back incomplete changes and rerun the failed batch |
+| Database connection failure | PostgreSQL is unavailable, connection settings are incorrect, or the database server is overloaded | The pipeline cannot write data to the target database | Verify database availability and connection settings before loading. Retry the connection up to three times with a five-minute interval |
+| Incorrect summary totals | Not all source records were loaded successfully or the summary data does not match the loaded records | Feed and expense reports may display inaccurate totals | Reconcile the summary tables against the loaded `feed_records` and `expenses` data. Reject or hold the batch when totals do not match |
+| Slow loading performance | Large batches, excessive individual insert operations, or database resource limitations | The load takes longer and delays report availability | Use a single database-side RPC transaction, review database indexes, and monitor the configured load-duration limit |
 
-### Source references and readiness
+## 10. Current Supabase REST/RPC Implementation and Deployment Guide
 
-Repository sources: `pipeline/transformation/load.py` (bundle inspection, conversions, writes, audit and CLI); `pipeline/transformation/transform.py` (metadata, summary counts and handover); `pipeline/transformation/orchestrate.py` (stage invocation); `scheduler.js`, `package.json` and `docs/scheduling.md` (daily schedule, retry and scheduler audit). Lab 5 supplies the required nine-section structure.
+This section is the authoritative operational guide and supersedes the earlier direct-PostgreSQL client instructions and historical implementation note above.
 
-Outstanding implementation requirements: extend loader and migration to all ten data files, including `market_price_reports_transformed.csv`, `batch_revenue_summary.csv` and `estimated_profit.csv`; strengthen privilege checks to verify each grant independently; verify deployed DDL, storage capacity, complete metadata counts and window consistency; expand audit fields and configure completion SLA and operational policies. The supplied entry point, migration, dependency manifest, schema/column preflight, same-run advisory locking and seven-table readback are present. Execute the supplied unit and integration tests against a disposable PostgreSQL database, including successful load, same-run replacement, other-run isolation, invalid bundles, rollback and readback mismatch. No tests or live database operations were performed for this documentation update. No source code, migration, configuration or other project files were modified.
+### Architecture and target data
+
+`python -m pipeline.load` reads and validates the approved run folder locally, performs the read-only `pipeline_load_preflight` RPC, then submits *one* `pipeline_load_bundle` request containing all ten datasets. The `SECURITY DEFINER` PostgreSQL function runs a single transaction, takes a transaction-scoped advisory lock for the `pipeline_run_id`, replaces only that run's rows in foreign-key-safe order, inserts in parent-before-child order, checks counts and persisted row values, enforces the financial-publication gate and configured storage/duration limits, and returns a receipt. Any insert/readback/duration failure raises inside a subtransaction, rolling back the entire replacement; only then may the function record a failed remote audit row. The Python loader always attempts a local JSON audit, including when authentication or network access fails.
+
+No direct table REST writes are used. The four operational outputs, market-price reports, three existing summaries, batch revenue, and estimated profit are submitted together: `pig_batches`, `feed_records`, `vaccination_records`, `expenses`, `market_price_reports`, `feed_summary`, `expense_summary`, `farm_expense_summary`, `batch_revenue_summary`, and `estimated_profit`. The target table/column definitions are described by the versioned baseline migrations; migration `003` adds RPC functions and grants only function execution to `service_role`. It does not create public write access or alter RLS policies.
+
+### Environment and credentials
+
+Copy `.env.example` to an ignored `.env` or inject variables through the host secret manager. The template contains placeholders only. Set:
+
+```dotenv
+PIPELINE_SUPABASE_URL=https://tmrsedhrwirmzqkfsjaj.supabase.co
+PIPELINE_SUPABASE_SECRET_KEY=YOUR_SECRET_KEY
+```
+
+For a legacy project, `PIPELINE_SUPABASE_SERVICE_ROLE_KEY=YOUR_LEGACY_SERVICE_ROLE_KEY` is an alternative; use one key variable, not both. A publishable/anon key is not sufficient. Keep the secret/service-role key on the backend only; never place it in frontend code, a command-line argument, logs, or source control. Extraction remains independently configured and its existing credentials are not read or changed by this Loading client. `.env` is ignored by Git; `.env.example` is intentionally trackable.
+
+To obtain the backend key, open the *Pipeline* project in the Supabase Dashboard and go to **Settings → API Keys**; create or copy a secret key for the Loading host. Supabase maps secret keys to the elevated `service_role`, which bypasses RLS, so keep it only in this backend and do not change or relax any RLS policy for this migration. If only the legacy JWT-based `service_role` key is available, use it in the legacy environment variable; Supabase is transitioning away from legacy `service_role` keys, so prefer the new secret-key format for new configuration. Do not copy any key into chat or this document.
+
+Timeouts may be set with `PIPELINE_SUPABASE_CONNECT_TIMEOUT_SECONDS` (default 5) and `PIPELINE_SUPABASE_REQUEST_TIMEOUT_SECONDS` (default 60). The loader also requires operational safeguards by default: `PIPELINE_LOAD_STORAGE_RESERVE_BYTES`, `PIPELINE_LOAD_STORAGE_AVAILABLE_BYTES`, `PIPELINE_LOAD_ESTIMATED_REQUIRED_BYTES`, and `PIPELINE_LOAD_MAX_DURATION_SECONDS`. These capacity values are operator-supplied inputs, not values measured by Supabase REST. Confirm them from a trusted, current capacity source; do not guess. The database RPC rechecks their arithmetic and enforces maximum transaction duration. `PIPELINE_LOAD_REQUIRE_OPERATIONAL_POLICY=false` is a policy relaxation and should not be used to bypass required controls.
+
+### Install the SQL migrations manually
+
+No migration has been applied to the Pipeline project by this implementation. In the Pipeline Supabase Dashboard, open SQL Editor and inspect the existing `prepapig_etl` schema first. These files are local deliverables under `pipeline/loading/migrations/`:
+
+1. `001_pipeline_load.sql` — initial run-scoped tables and indexes.
+2. `002_loading_full_scope.sql` — market-price and financial outputs plus loading-ledger columns/constraints.
+3. `003_pipeline_load_rpc.sql` — preflight, atomic bundle load, load-status, and read-only dashboard summary RPC. The updated summary response partitions recorded expense rows by `batch_id`, reports active farm counts, and exposes selected market-price freshness/verification provenance.
+4. `004_loading_dashboard_performance.sql` — allowlisted, service-role-only paginated read access to the ten loaded datasets. This adds no tables or columns and performs no writes.
+
+The first two files are pre-existing schema baseline migrations, not just RPC installation. **Do not blindly apply them to a populated project:** compare the schema and migration history first, and have the project/database owner approve any missing schema changes. If the baseline is already present and compatible, install the reviewed RPC/dashboard migrations `003` then `004` through SQL Editor. If the baseline is missing, resolve the schema plan with the owner before applying `001`/`002`; do not run production data-changing SQL without explicit authorization. Paste/run one migration at a time in order. Do not run migrations with the loader API key. The loader's `--migrate-only` option only prints the local migration files; it does not execute SQL.
+
+### Read-only installation verification
+
+After installation, use this read-only SQL in SQL Editor. It reports function security mode and confirms that `anon` and `authenticated` cannot execute these RPCs while `service_role` can:
+
+```sql
+SELECT p.proname,
+       pg_get_function_identity_arguments(p.oid) AS arguments,
+       p.prosecdef AS security_definer,
+       has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_can_execute,
+       has_function_privilege('authenticated', p.oid, 'EXECUTE') AS authenticated_can_execute,
+       has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_role_can_execute
+FROM pg_proc AS p
+JOIN pg_namespace AS n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname IN ('pipeline_load_preflight', 'pipeline_load_bundle',
+                    'pipeline_load_status', 'pipeline_loading_dashboard',
+                    'pipeline_loading_dashboard_page')
+ORDER BY p.proname;
+```
+
+Expected: five functions, `security_definer = true`, `anon_can_execute = false`, `authenticated_can_execute = false`, and `service_role_can_execute = true`. Confirm the expected tables using this separate read-only query:
+
+```sql
+SELECT table_name
+FROM information_schema.tables
+WHERE table_schema = 'prepapig_etl' AND table_type = 'BASE TABLE'
+ORDER BY table_name;
+```
+
+Then run the authenticated but read-only API/schema/permissions probe (after setting the environment variables):
+
+```sh
+python -m pipeline.load --check-api
+```
+
+Or run the opt-in read-only integration test only when you explicitly authorize the network request:
+
+```sh
+PIPELINE_SUPABASE_READONLY_INTEGRATION=I_UNDERSTAND_THIS_MAKES_READ_ONLY_NETWORK_REQUESTS python -m unittest tests.test_loading_supabase_integration -v
+```
+
+Neither command writes target records or applies a migration. A successful check verifies API authentication and installed RPC schema/permissions, not end-to-end data loading.
+
+### Loading, retries, and audit
+
+To run a controlled actual load after reviewing the target project, verifying migrations, setting the required policy values, and obtaining approval for writes:
+
+```sh
+python -m pipeline.load "PATH_TO_TRANSFORMED_DATASET" --max-attempts 1 --retry-interval-seconds 0
+```
+
+For scheduler operation, the transformation stage uses `--no-load` when the scheduler owns the separate Load stage, preventing duplicate invocation. The direct transformation orchestrator otherwise loads an approved bundle by default; `--no-load` remains its opt-out.
+
+The read-only dashboard reads the latest successful run from `pipeline_loading_dashboard`; `pipeline_loading_dashboard_page` exposes a paginated, allowlisted view of each of the ten loaded datasets. The financial-first frontend keeps estimated standing value distinct from realized sales and marks financial values provisional when approval/publication is held or evidence/expense coverage requires review. The Python server continues to serve the rebuilt frontend from `loading-dashboard/dist`; no Supabase keys are sent to the browser. Full dataset browsing requires migration `004`. Remote run status can be queried after an ambiguous outcome:
+
+```sh
+python -m pipeline.load --status LOAD_RUN_ID
+```
+
+A write timeout or dropped connection is treated as ambiguous: the client does **not** blindly replay the mutation. It checks the unique `load_run_id` once; if the outcome remains unknown, use the local audit file to recover that ID, query `--status`, and resolve with an operator before rerunning. Only failures explicitly classified as rolled-back/retryable may be retried. Local audit JSON defaults to `data/logs/load/audit/` and can be redirected with `PIPELINE_LOAD_LOG_DIR`; the file contains sanitized error messages and is attempted even when Supabase is unavailable.
+
+### Read-only record verification
+
+After an approved load, substitute the exact `pipeline_run_id` in the following SELECT-only query. It compares persisted row counts across all ten target tables:
+
+```sql
+SELECT 'pig_batches' AS table_name, count(*) AS row_count FROM prepapig_etl.pig_batches WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'feed_records', count(*) FROM prepapig_etl.feed_records WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'vaccination_records', count(*) FROM prepapig_etl.vaccination_records WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'expenses', count(*) FROM prepapig_etl.expenses WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'market_price_reports', count(*) FROM prepapig_etl.market_price_reports WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'feed_summary', count(*) FROM prepapig_etl.feed_summary WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'expense_summary', count(*) FROM prepapig_etl.expense_summary WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'farm_expense_summary', count(*) FROM prepapig_etl.farm_expense_summary WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'batch_revenue_summary', count(*) FROM prepapig_etl.batch_revenue_summary WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+UNION ALL SELECT 'estimated_profit', count(*) FROM prepapig_etl.estimated_profit WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID';
+```
+
+The ledger query is also read-only:
+
+```sql
+SELECT load_run_id, pipeline_run_id, transformation_run_id, status,
+       started_at, ended_at, duration_seconds, records_received,
+       records_inserted, pre_load_result, post_load_result,
+       publication_status, error_code, error_message
+FROM prepapig_etl.load_runs
+WHERE pipeline_run_id = 'YOUR_PIPELINE_RUN_ID'
+ORDER BY started_at DESC;
+```
+
+### Unit tests and limits
+
+The automated tests mock HTTP/RPC and do not connect to Supabase. Run the four requested suites and the full suite with:
+
+```sh
+python -m unittest tests.test_loading -v
+python -m unittest tests.test_loading_package -v
+python -m unittest tests.test_loading_readiness -v
+python -m unittest tests.test_transformation_orchestrator -v
+python -m unittest discover -s tests -t . -v
+node --check scheduler.js
+```
+
+The SQL file has not been applied or executed by this workflow; static unit assertions are not a substitute for PostgreSQL parsing or a disposable test project. Unit tests cannot prove live credentials, deployed schema compatibility, RPC ownership/permissions, true transaction rollback, concurrency behavior, storage measurements, or a real ten-dataset load. After explicit authorization and installation, a controlled end-to-end test must use a designated test project/run ID, be reviewed for retained test rows, and be independently reconciled before reporting success. Do not point tests at production/shared data by default.

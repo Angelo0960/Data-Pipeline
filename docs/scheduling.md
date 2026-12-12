@@ -8,10 +8,11 @@ The Node.js scheduler has no hard-coded run time and does not start as a backgro
 - `PREPAPIG_TIMEZONE`: required IANA timezone (for example `Asia/Manila`).
 - `PIPELINE_DATA_DIR`: optional pipeline data root; defaults to `pipeline/data` inside the repository. Extraction log lines always append to the fixed repository file `pipeline/data/extraction/extraction.log`; JSON run metadata is stored under `<data-dir>/extraction/audit/` for scheduler handoff and retry.
 - `PIPELINE_PYTHON`: optional Python executable; defaults to `python`.
-- `PIPELINE_DATABASE_URL`: required by the final Load stage; use only a separate PostgreSQL destination and never commit or print the connection string.
+- `PIPELINE_SUPABASE_URL` and `PIPELINE_SUPABASE_SECRET_KEY`: required by the final Loading stage; alternatively use `PIPELINE_SUPABASE_SERVICE_ROLE_KEY` for a legacy service-role JWT. Keep the backend key in the scheduler host's secret store; never expose it to the dashboard frontend or logs.
+- `PIPELINE_LOAD_STORAGE_RESERVE_BYTES`, `PIPELINE_LOAD_STORAGE_AVAILABLE_BYTES`, `PIPELINE_LOAD_ESTIMATED_REQUIRED_BYTES`, and `PIPELINE_LOAD_MAX_DURATION_SECONDS`: required operational safeguards by default. Supply current values verified by the operator; the REST API does not measure storage capacity.
 - `PREPAPIG_SCHEDULER_LOG`: optional JSONL audit path; defaults to `<data-dir>/logs/scheduler/runs.jsonl`.
 
-Apply the PostgreSQL migration and set its destination connection before enabling the full scheduled chain; see [`loading.md`](loading.md). The source Supabase configuration remains in the Extraction Stage's environment.
+Install and verify the reviewed Pipeline Supabase RPC migration before enabling the full scheduled chain; see [`loading.md`](loading.md). Loading destination credentials remain independently configured from the source Supabase Extraction credentials.
 
 ## Start and validate
 
@@ -33,7 +34,7 @@ Each scheduled invocation performs these steps in order:
 2. Read the newly written extraction audit and require `SUCCESS`, `PASS`, and `APPROVED` before continuing.
 3. Run the handover and Transformation Stage using that extraction run's CSV path and metadata.
 4. Verify the resulting transformation metadata is `PASS`/`APPROVED` with zero quarantined rows.
-5. Load that exact run-scoped bundle into PostgreSQL.
+5. Load that exact run-scoped bundle through the single Pipeline Supabase REST RPC transaction.
 
 The scheduler stops at the first failed or unapproved stage. Each attempt appends a JSONL record with scheduler run ID, stage statuses, failed stage, extraction (`pipeline_run_id`), transformation and load run IDs when available, timestamps, and a sanitized error. The Extraction Stage retains its own watermark and audit records.
 
@@ -45,4 +46,4 @@ For a downstream Transformation or Load failure, retry the *same approved extrac
 npm run retry -- PREPAPIG_<run-id>
 ```
 
-This command verifies the saved extraction audit is still `SUCCESS`/`PASS`/`APPROVED`, then re-runs Transformation and Load for its existing CSVs. The PostgreSQL loader replaces only that extraction run's destination rows transactionally, so retrying does not append duplicates or alter the successful Extraction watermark. A failed extraction is not eligible for this retry command; a later scheduled attempt can retry extraction from the last successful watermark.
+This command verifies the saved extraction audit is still `SUCCESS`/`PASS`/`APPROVED`, then re-runs Transformation and Load for its existing CSVs. The Supabase RPC replaces only that run's destination rows atomically, so retrying does not append duplicates or alter the successful Extraction watermark. A network timeout during the mutation is treated as ambiguous and is not blindly replayed; inspect the load status before a manual retry. A failed extraction is not eligible for this retry command; a later scheduled attempt can retry extraction from the last successful watermark.

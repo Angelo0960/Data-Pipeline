@@ -120,7 +120,7 @@ async function runDownstream(settings, extraction, record) {
   const inputDir = path.join(settings.dataDir, "raw", pipelineRunId);
   const metadataPath = path.join(settings.dataDir, "extraction", "audit", `${pipelineRunId}.json`);
   record.stage_results.transformation = "RUNNING";
-  await runCommand(settings.python, ["-m", "pipeline.transformation.orchestrate", "--input-dir", inputDir, "--metadata", metadataPath, "--output-dir", settings.dataDir], "transformation");
+  await runCommand(settings.python, ["-m", "pipeline.transformation.orchestrate", "--no-load", "--input-dir", inputDir, "--metadata", metadataPath, "--output-dir", settings.dataDir], "transformation");
   const bundle = path.join(settings.dataDir, "transformed", pipelineRunId);
   let transformed;
   try { transformed = await readJson(path.join(bundle, "transformation_metadata.json")); }
