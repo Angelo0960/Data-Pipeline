@@ -1,3 +1,0 @@
-# Loading uses Python's standard-library HTTPS client and Supabase REST RPC.
-# Psycopg is not a runtime dependency. Optional local PostgreSQL tests, if used,
-# must install their own test-only driver and use a disposable database.
