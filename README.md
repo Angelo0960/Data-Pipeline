@@ -9,7 +9,7 @@
 
 ## Pipeline Overview
 
-The **PrepAPig Batch Data Pipeline** extracts accumulated pig-farming data from the PrepAPig operational database, validates and transforms it into run-scoped outputs, and can load approved outputs into a separate PostgreSQL destination. An optional Node.js Cron scheduler runs the stages in order when started with a configured daily time and IANA timezone; no schedule is hard-coded or started automatically.
+The **PrepAPig Batch Data Pipeline** extracts accumulated pig-farming data from the PrepAPig operational database, validates and transforms it into run-scoped outputs, and can load approved outputs into the Pipeline Supabase project through a single REST RPC transaction. An optional Node.js Cron scheduler runs the stages in order when started with a configured daily time and IANA timezone; no schedule is hard-coded or started automatically.
 
 The pipeline covers these farming-related datasets:
 
@@ -31,9 +31,9 @@ The extraction and transformation stages can be run on demand or invoked by the 
 2. Validate and clean the extracted data.
 3. Calculate, transform, and aggregate the records.
 4. Write run-scoped transformed CSV files, quality reports, and audit logs.
-5. The intended load stage accepts only a PASS/APPROVED run into a separate PostgreSQL destination; end-to-end invocation is currently blocked by missing setup artifacts.
+5. For an approved run, the transformation orchestrator can invoke the Supabase RPC Loading stage. The recurring scheduler records and validates each stage, then loads the same approved run-scoped bundle.
 
-**Load implementation status:** run-scoped loader code exists at `pipeline/transformation/load.py`, but the orchestrator calls a missing `pipeline.load` module and the expected migration `pipeline/migrations/001_pipeline_load.sql` is absent. PostgreSQL loading is not runnable end to end until those gaps are fixed. The intended behavior is transactional replacement of rows for the same `pipeline_run_id`.
+**Load implementation status:** `pipeline.load` sends the approved ten-dataset bundle through the Loading API client to a single atomic Supabase RPC. `pipeline.transformation.orchestrate` loads by default; pass `--no-load` for transform-only operation. Install and verify the SQL functions before enabling loads. The RPC replaces rows only for the same `pipeline_run_id`; there is no direct PostgreSQL connection in normal Loading execution. Live deployment and loading have not been verified.
 
 ### Technologies
 
@@ -42,7 +42,7 @@ The extraction and transformation stages can be run on demand or invoked by the 
 | PrepAPig operational database | Source of accumulated farming data |
 | Python | Implemented extraction, validation, transformation, calculations, summaries, and CSV/audit output |
 | Scheduler | Node.js Cron entry point in `scheduler.js`; requires `PREPAPIG_DAILY_TIME` and `PREPAPIG_TIMEZONE`, and runs only when explicitly started |
-| PostgreSQL | Intended separate destination in the `prepapig_etl` schema; set `PIPELINE_DATABASE_URL` when configured, but the migration and orchestration entry point are missing |
+| Supabase REST API | Pipeline destination at `https://tmrsedhrwirmzqkfsjaj.supabase.co`; backend-only key and manually installed RPC migrations are required |
 
 ## Data Lineage
 
@@ -59,10 +59,10 @@ PrepAPig operational database
  Run-scoped CSV outputs and audit logs  [implemented]
              │
              ▼
- Separate PostgreSQL database → reports and analytics  [optional load stage; configured separately]
+ Supabase project via HTTPS REST RPC → reports and analytics  [Loading implementation; database migration is not yet deployed]
 ```
 
-The extraction and transformation stages can be invoked on demand. PostgreSQL loading remains blocked until the loader entry point and migration are supplied or corrected. The scheduler is configurable but is not running unless started by a long-lived host process.
+The extraction and transformation stages can be invoked on demand. The transformation orchestrator loads an approved bundle automatically by default; use `--no-load` for file-only transformation. The recurring scheduler is configurable but does not run unless started by a long-lived host process.
 
 ## Extraction run logging
 
@@ -70,7 +70,7 @@ Each run creates a unique `pipeline_run_id`, records `SUCCESS`, `WARNING`, or `F
 
 ## Current implementation status
 
-- **Implemented:** extraction handover checks, transformation, farm-level expense summaries, quality reports, and run-scoped audit output. Loader code exists, but end-to-end PostgreSQL loading is blocked by the missing entry point and migration described in [`docs/loading/loading.md`](docs/loading/loading.md).
+- **Implemented:** extraction handover checks, transformation, farm-level expense summaries, quality reports, run-scoped audit output, and the Supabase REST/RPC loader. The orchestrator loads approved bundles by default; install the RPC migrations and configure the backend-only key before using the destination.
 - **Scheduler:** configurable Node.js Cron orchestration is in [`scheduler.js`](scheduler.js); setup, stage order, and retries are documented in [`docs/scheduling.md`](docs/scheduling.md).
-- **Manual load:** not currently runnable; `pipeline.load` and its expected migration are absent. Do not treat the intended command as verified until the setup gaps are resolved.
+- **Transform only:** pass `--no-load` to `pipeline.transformation.orchestrate`; direct `pipeline.transformation.transform` runs remain file-only.
 - **Start schedule:** `npm run schedule` after setting `PREPAPIG_DAILY_TIME` and `PREPAPIG_TIMEZONE`; run `npm run validate-schedule` first.

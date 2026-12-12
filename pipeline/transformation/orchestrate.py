@@ -79,7 +79,7 @@ def build_handover(input_dir: Path, extraction_metadata_path: Path) -> tuple[dic
     return handover, handover_path
 
 
-def run_from_extraction(input_dir: Path, metadata_path: Path, output_dir: Path, *, load: bool = False) -> int:
+def run_from_extraction(input_dir: Path, metadata_path: Path, output_dir: Path, *, load: bool = True) -> int:
     handover, handover_path = build_handover(input_dir, metadata_path)
     if handover.get("handover_decision") != "APPROVED":
         raise OrchestrationError(
@@ -113,7 +113,10 @@ def main() -> int:
     parser.add_argument("--input-dir", required=True, type=Path, help="Extraction output folder")
     parser.add_argument("--metadata", required=True, type=Path, help="Extraction audit metadata JSON")
     parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parents[2] / "pipeline" / "data")
-    parser.add_argument("--load", action="store_true", help="Load the approved output bundle into the configured PostgreSQL destination")
+    load_group = parser.add_mutually_exclusive_group()
+    load_group.add_argument("--load", dest="load", action="store_true", help="Load the approved bundle after transformation (default)")
+    load_group.add_argument("--no-load", dest="load", action="store_false", help="Transform only; do not invoke PostgreSQL loading")
+    parser.set_defaults(load=True)
     args = parser.parse_args()
     try:
         return run_from_extraction(args.input_dir, args.metadata, args.output_dir, load=args.load)
