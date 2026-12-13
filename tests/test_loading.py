@@ -609,6 +609,449 @@ class LoadingTests(unittest.TestCase):
         self.assertEqual(record["post_load_result"], "FAIL")
 
    
+    # L-TC04 - Database Connection Error Handling
+    def test_l_tc04_database_connection_error_handling(self):
+        class UnavailableApi:
+            def __init__(self):
+                self.calls = []
+
+            def rpc(self, name, params, **kwargs):
+                self.calls.append(name)
+                raise SupabaseApiError("Could not connect to Supabase API", code="API_CONNECTION")
+
+        api = UnavailableApi()
+        audit_dir = self.root / "offline-audit"
+        with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+            with self.assertRaisesRegex(LoadError, "Could not connect"):
+                load_approved_bundle(self.bundle, client=api)
+        self.assertEqual(api.calls, ["pipeline_load_preflight"])
+        audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(audit["status"], "FAILED")
+        self.assertEqual(audit["error_code"], "API_CONNECTION")
+        self.assertEqual(audit["pre_load_result"], "FAIL")
+
+        scenarios = (
+            ("timeout", TimeoutError("timeout"), None, "API_TIMEOUT", "timed out", 2, True),
+            ("auth", None, HttpResponse(401, b'{"code":"PGRST301","message":"invalid api key"}', {}), "PGRST301", "invalid api key", 1, False),
+            ("permission", None, HttpResponse(403, b'{"code":"42501","message":"permission denied"}', {}), "42501", "permission denied", 1, False),
+            ("rpc-missing", None, HttpResponse(404, b'{"code":"PGRST202","message":"RPC unavailable"}', {}), "PGRST202", "RPC unavailable", 1, False),
+            ("server-error", None, HttpResponse(503, b'{"code":"PGRST000","message":"service unavailable"}', {}), "PGRST000", "service unavailable", 2, True),
+            ("connection", ConnectionError("connection refused"), None, "API_CONNECTION", "Could not connect", 2, True),
+        )
+        for name, raised, response, expected_code, expected_message, attempts, retryable in scenarios:
+            with self.subTest(api_failure=name):
+                transport = Mock(side_effect=raised) if raised else Mock(return_value=response)
+                api = SupabaseApiClient(
+                    "https://unit-test.supabase.co", "sb_secret_unit_test",
+                    transport=transport,
+                )
+                audit_dir = self.root / f"{name}-preflight-audit"
+                with patch("pipeline.loading.supabase_client.time.sleep"), patch.dict(
+                    "os.environ", self.operational_env(audit_dir), clear=False
+                ):
+                    with self.assertRaises(LoadError) as caught:
+                        load_approved_bundle(self.bundle, client=api)
+                self.assertEqual(caught.exception.error_code, expected_code)
+                self.assertEqual(caught.exception.retryable, retryable)
+                self.assertIn(expected_message, str(caught.exception))
+                self.assertNotIn("sb_secret_unit_test", str(caught.exception))
+                self.assertEqual(transport.call_count, attempts)
+                self.assertTrue(all("/rpc/pipeline_load_preflight" in call.args[1]
+                                    for call in transport.call_args_list))
+                audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+                self.assertEqual(audit["status"], "FAILED")
+                self.assertEqual(audit["error_code"], expected_code)
+                self.assertEqual(audit["pre_load_result"], "FAIL")
+
+        missing_key_audit = self.root / "missing-key-audit"
+        env = self.operational_env(missing_key_audit)
+        env["PIPELINE_SUPABASE_URL"] = "https://unit-test.supabase.co"
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaises(LoadError) as caught:
+                load_approved_bundle(self.bundle)
+        self.assertEqual(caught.exception.error_code, "MISSING_API_KEY")
+        missing_key_record = json.loads(
+            next(missing_key_audit.glob("*.json")).read_text(encoding="utf-8")
+        )
+        self.assertEqual(missing_key_record["status"], "FAILED")
+        self.assertEqual(missing_key_record["pre_load_result"], "FAIL")
+
+    # L-TC05 - Data Integrity Validation
+    def test_l_tc05_data_integrity_validation(self):
+        cases = []
+
+        def duplicate_primary(bundle):
+            def mutate(fields, rows):
+                rows.append(dict(rows[0]))
+                return fields
+            self._rewrite_csv(bundle, "pig_batches_transformed.csv", mutate)
+            path = bundle / "transformation_metadata.json"
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+            metadata["counts"]["pig_batches"]["accepted_records"] += 1
+            path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        def duplicate_summary(bundle):
+            def mutate(fields, rows):
+                rows.append(dict(rows[0]))
+                return fields
+            self._rewrite_csv(bundle, "feed_summary.csv", mutate)
+            path = bundle / "transformation_metadata.json"
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+            metadata["summary_rows"]["feed_summary"] += 1
+            path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        def remove_required_column(bundle):
+            def mutate(fields, rows):
+                return [field for field in fields if field != "batch_code"]
+            self._rewrite_csv(bundle, "pig_batches_transformed.csv", mutate)
+
+        def empty_required_value(bundle):
+            self._rewrite_csv(
+                bundle,
+                "pig_batches_transformed.csv",
+                lambda fields, rows: rows[0].update(batch_code=""),
+            )
+
+        def invalid_uuid(bundle):
+            self._rewrite_csv(bundle, "pig_batches_transformed.csv", lambda fields, rows: rows[0].update(id="not-a-uuid"))
+
+        def invalid_foreign_key(bundle):
+            self._rewrite_csv(bundle, "feed_records_transformed.csv", lambda fields, rows: rows[0].update(batch_id="00000000-0000-4000-8000-000000000099"))
+
+        def invalid_numeric(bundle):
+            self._rewrite_csv(bundle, "expenses_transformed.csv", lambda fields, rows: rows[0].update(amount="not-money"))
+
+        def invalid_type(bundle):
+            self._rewrite_csv(bundle, "pig_batches_transformed.csv", lambda fields, rows: rows[0].update(pig_count="6.5"))
+
+        def missing_file(bundle):
+            (bundle / "vaccination_records_transformed.csv").unlink()
+
+        def inconsistent_run_id(bundle):
+            self._rewrite_csv(bundle, "expense_summary.csv", lambda fields, rows: rows[0].update(pipeline_run_id="OTHER_RUN"))
+
+        def invalid_summary_reference(bundle):
+            self._rewrite_csv(bundle, "batch_revenue_summary.csv", lambda fields, rows: rows[0].update(market_price_report_id="00000000-0000-4000-8000-000000000099"))
+
+        def mismatched_financial_total(bundle):
+            self._rewrite_csv(bundle, "estimated_profit.csv", lambda fields, rows: rows[0].update(total_recorded_expenses="999.00"))
+
+        def missing_derived_schema_column(bundle):
+            def mutate(fields, rows):
+                return [field for field in fields if field != "price_eligible"]
+            self._rewrite_csv(bundle, "market_price_reports_transformed.csv", mutate)
+
+        cases.extend([
+            ("duplicate-primary", duplicate_primary, "missing or duplicate primary key"),
+            ("duplicate-composite", duplicate_summary, "duplicate summary keys"),
+            ("missing-required-column", remove_required_column, "missing required columns: batch_code"),
+            ("empty-required-value", empty_required_value, "batch_code must be nonblank and unique"),
+            ("invalid-uuid", invalid_uuid, "pig_batches.id is not a valid UUID"),
+            ("invalid-foreign-key", invalid_foreign_key, "batch_id does not reference a batch"),
+            ("invalid-numeric", invalid_numeric, "not a valid two-decimal number"),
+            ("incorrect-type", invalid_type, "pig_count is not an integer"),
+            ("missing-required-file", missing_file, "Bundle is incomplete"),
+            ("inconsistent-run-id", inconsistent_run_id, "pipeline_run_id does not match this bundle"),
+            ("invalid-summary-reference", invalid_summary_reference, "does not reference this run"),
+            ("financial-summary-mismatch", mismatched_financial_total, "total_recorded_expenses does not reconcile"),
+            ("invalid-schema-mapping", missing_derived_schema_column, "missing derived columns: price_eligible"),
+        ])
+        for name, mutate, expected_message in cases:
+            with self.subTest(scenario=name):
+                copied = self._copy_bundle(name)
+                mutate(copied)
+                self._assert_invalid_bundle_never_reaches_load_rpc(copied, name, expected_message)
+
+    # L-REG06 - Target schema incompatibility
+    def test_target_schema_incompatibility_fails_before_bundle_rpc(self):
+        api = FakeSupabaseClient(preflight_status="FAIL")
+        audit_dir = self.root / "schema-audit"
+        with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+            with self.assertRaisesRegex(LoadError, "Destination schema preflight failed"):
+                load_approved_bundle(self.bundle, client=api)
+        self.assertEqual([call[0] for call in api.calls], ["pipeline_load_preflight"])
+        self.assertEqual(len(list(audit_dir.glob("*.json"))), 1)
+
+    # L-TC07 - Loading Failure Handling | Loading failure handling
+    def test_l_tc07_loading_failure_handling(self):
+        failures = (
+            ("23505", "Duplicate record"),
+            ("23503", "Foreign-key"),
+            ("P0001", "persisted-data verification failed"),
+        )
+        for error_code, expected_message in failures:
+            with self.subTest(error_code=error_code):
+                api = FakeSupabaseClient(load_status="FAILED", error_code=error_code)
+                audit_dir = self.root / f"rpc-failure-{error_code}"
+                with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+                    with self.assertRaisesRegex(LoadError, expected_message):
+                        load_approved_bundle(self.bundle, client=api)
+                audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+                self.assertEqual(audit["status"], "FAILED")
+                self.assertEqual(audit["load_status"], "FAILED")
+                self.assertEqual(audit["records_inserted"], {name: 0 for name in EXPECTED_DATASETS})
+                self.assertEqual(audit["error_code"], error_code)
+                self.assertEqual(audit["post_load_result"], "FAIL")
+
+    # L-TC07 - Loading Failure Handling | Failed atomic receipt cannot report partial inserts
+    def test_l_tc07_failed_atomic_receipt_cannot_report_partial_inserts(self):
+        class PartialFailureApi(FakeSupabaseClient):
+            def rpc(self, name, params, **kwargs):
+                result = super().rpc(name, params, **kwargs)
+                if name == "pipeline_load_bundle":
+                    result["records_inserted"]["pig_batches"] = 1
+                    result["error_code"] = "23505"
+                    result["status"] = result["load_status"] = "FAILED"
+                    result["post_load_result"] = "FAIL"
+                    result["error_message"] = "Constraint violation"
+                return result
+
+        api = PartialFailureApi(load_status="FAILED", error_code="23505")
+        audit_dir = self.root / "partial-atomic-failure-audit"
+        with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+            with self.assertRaisesRegex(LoadError, "Constraint violation"):
+                load_approved_bundle(self.bundle, client=api)
+        audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(audit["status"], "FAILED")
+        self.assertEqual(audit["records_inserted"], {name: 0 for name in EXPECTED_DATASETS})
+        self.assertNotEqual(audit["status"], "SUCCESS")
+
+    # L-TC07 - Loading Failure Handling | Ambiguous rpc outcome is checked without replay
+    def test_l_tc07_ambiguous_rpc_outcome_is_checked_without_replay(self):
+        class AmbiguousApi(FakeSupabaseClient):
+            def rpc(self, name, params, **kwargs):
+                if name == "pipeline_load_bundle":
+                    self.calls.append((name, params, kwargs))
+                    raise SupabaseApiError(
+                        "request timeout", code="API_TIMEOUT", ambiguous=True
+                    )
+                if name == "pipeline_load_status":
+                    self.calls.append((name, params, kwargs))
+                    return {"status": "NOT_FOUND", "load_run_id": params["p_load_run_id"]}
+                return super().rpc(name, params, **kwargs)
+
+        api = AmbiguousApi()
+        audit_dir = self.root / "ambiguous-outcome-audit"
+        with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+            with self.assertRaisesRegex(LoadError, "outcome is unknown"):
+                load_approved_bundle(self.bundle, client=api)
+        self.assertEqual([name for name, _, _ in api.calls], [
+            "pipeline_load_preflight", "pipeline_load_bundle", "pipeline_load_status",
+        ])
+        self.assertEqual(sum(name == "pipeline_load_bundle" for name, _, _ in api.calls), 1)
+        audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(audit["status"], "FAILED")
+        self.assertEqual(audit["records_inserted"], {name: 0 for name in EXPECTED_DATASETS})
+
+    # L-TC07 - Loading Failure Handling | Invalid receipt and reconciliation mismatch fail
+    def test_l_tc07_invalid_receipt_and_reconciliation_mismatch_fail(self):
+        class InvalidReceiptApi(FakeSupabaseClient):
+            def rpc(self, name, params, **kwargs):
+                result = super().rpc(name, params, **kwargs)
+                return [result] if name == "pipeline_load_bundle" else result
+
+        class PostLoadMismatchApi(FakeSupabaseClient):
+            def rpc(self, name, params, **kwargs):
+                result = super().rpc(name, params, **kwargs)
+                if name == "pipeline_load_bundle":
+                    result["post_load_result"] = "FAIL"
+                return result
+
+        cases = (
+            ("invalid-receipt", InvalidReceiptApi(), "invalid receipt"),
+            ("post-load-mismatch", PostLoadMismatchApi(), "did not pass pre-load and post-load validation"),
+        )
+        for name, api, message in cases:
+            with self.subTest(receipt=name):
+                audit_dir = self.root / f"{name}-audit"
+                with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+                    with self.assertRaisesRegex(LoadError, message):
+                        load_approved_bundle(self.bundle, client=api)
+                audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+                self.assertEqual(audit["status"], "FAILED")
+                self.assertEqual(audit["records_inserted"], {key: 0 for key in EXPECTED_DATASETS})
+
+    # L-TC07 - Loading Failure Handling | Terminal status reconciliation never replays bundle
+    def test_l_tc07_terminal_status_reconciliation_never_replays_bundle(self):
+        class LostResponseApi(FakeSupabaseClient):
+            def rpc(self, name, params, **kwargs):
+                if name == "pipeline_load_bundle":
+                    self.terminal_receipt = super().rpc(name, params, **kwargs)
+                    raise SupabaseApiError(
+                        "response lost after submission", code="API_TIMEOUT", ambiguous=True
+                    )
+                if name == "pipeline_load_status":
+                    self.calls.append((name, params, kwargs))
+                    self.asserted_load_id = params["p_load_run_id"]
+                    self.status_kwargs = kwargs
+                    return self.terminal_receipt
+                return super().rpc(name, params, **kwargs)
+
+        expected_counts = {table: len(rows) for table, rows in EXPECTED_RECORDS.items()}
+        for terminal_status in ("SUCCESS", "FAILED"):
+            with self.subTest(terminal_status=terminal_status):
+                api = LostResponseApi(
+                    load_status=terminal_status,
+                    error_code="23505" if terminal_status == "FAILED" else None,
+                )
+                audit_dir = self.root / f"reconciled-{terminal_status.lower()}-audit"
+                with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+                    if terminal_status == "SUCCESS":
+                        result = load_approved_bundle(self.bundle, client=api)
+                        self.assertEqual(result["status"], "SUCCESS")
+                        self.assertEqual(result["records_inserted"], expected_counts)
+                    else:
+                        with self.assertRaisesRegex(LoadError, "Duplicate record") as caught:
+                            load_approved_bundle(self.bundle, client=api)
+                        self.assertEqual(caught.exception.error_code, "23505")
+
+                self.assertEqual([call[0] for call in api.calls], [
+                    "pipeline_load_preflight", "pipeline_load_bundle", "pipeline_load_status",
+                ])
+                self.assertEqual(sum(call[0] == "pipeline_load_bundle" for call in api.calls), 1)
+                self.assertEqual(api.asserted_load_id, api.terminal_receipt["load_run_id"])
+                self.assertTrue(api.status_kwargs["read_only"])
+                audit = json.loads(next(audit_dir.glob("*.json")).read_text(encoding="utf-8"))
+                self.assertEqual(audit["status"], terminal_status)
+                if terminal_status == "FAILED":
+                    self.assertEqual(audit["records_inserted"], {key: 0 for key in EXPECTED_DATASETS})
+                    self.assertEqual(audit["error_code"], "23505")
+
+    # L-REG07 - Receipt count reconciliation
+    def test_rpc_receipt_count_mismatch_is_not_reported_as_success(self):
+        api = FakeSupabaseClient(count_mismatch=True)
+        audit_dir = self.root / "mismatch-audit"
+        with patch.dict("os.environ", self.operational_env(audit_dir), clear=False):
+            with self.assertRaisesRegex(LoadError, "record-count reconciliation"):
+                load_approved_bundle(self.bundle, client=api)
+        self.assertEqual(len(list(audit_dir.glob("*.json"))), 1)
+
+    # L-REG08 - Insufficient storage
+    def test_insufficient_storage_fails_before_network_and_writes_local_audit(self):
+        api = FakeSupabaseClient()
+        env = self.operational_env(self.root / "capacity-audit")
+        env.update({
+            "PIPELINE_LOAD_STORAGE_RESERVE_BYTES": "50",
+            "PIPELINE_LOAD_STORAGE_AVAILABLE_BYTES": "100",
+            "PIPELINE_LOAD_ESTIMATED_REQUIRED_BYTES": "60",
+        })
+        with patch.dict("os.environ", env, clear=False):
+            with self.assertRaisesRegex(LoadError, "Insufficient destination storage"):
+                load_approved_bundle(self.bundle, client=api)
+        self.assertEqual(api.calls, [])
+        self.assertEqual(len(list((self.root / "capacity-audit").glob("*.json"))), 1)
+
+    # L-REG09 - Storage capacity boundary
+    def test_storage_capacity_threshold_below_at_and_above(self):
+        for available_bytes, should_load in ((109, False), (110, True), (111, True)):
+            with self.subTest(available_bytes=available_bytes):
+                api = FakeSupabaseClient()
+                audit_dir = self.root / f"capacity-boundary-{available_bytes}"
+                env = self.operational_env(audit_dir)
+                env.update({
+                    "PIPELINE_LOAD_STORAGE_RESERVE_BYTES": "50",
+                    "PIPELINE_LOAD_STORAGE_AVAILABLE_BYTES": str(available_bytes),
+                    "PIPELINE_LOAD_ESTIMATED_REQUIRED_BYTES": "60",
+                })
+                with patch.dict("os.environ", env, clear=False):
+                    if should_load:
+                        result = load_approved_bundle(self.bundle, client=api)
+                        self.assertEqual(result["status"], "SUCCESS")
+                        self.assertEqual([name for name, _, _ in api.calls], [
+                            "pipeline_load_preflight", "pipeline_load_bundle",
+                        ])
+                    else:
+                        with self.assertRaisesRegex(LoadError, "Insufficient destination storage"):
+                            load_approved_bundle(self.bundle, client=api)
+                        self.assertEqual(api.calls, [])
+                self.assertEqual(len(list(audit_dir.glob("*.json"))), 1)
+
+    # L-REG10 - Credential redaction
+    def test_api_error_credential_is_redacted_from_exception_and_audit(self):
+        credential = "synthetic-secret-do-not-leak-12345"
+        response = HttpResponse(
+            503,
+            json.dumps({"code": "PGRST000", "message": f"upstream rejected {credential}"}).encode(),
+            {},
+        )
+        transport = Mock(return_value=response)
+        api = SupabaseApiClient(
+            "https://unit-test.supabase.co", credential, transport=transport
+        )
+        audit_dir = self.root / "credential-sanitization-audit"
+        with patch("pipeline.loading.supabase_client.time.sleep"), patch.dict(
+            "os.environ", self.operational_env(audit_dir), clear=False
+        ):
+            with self.assertRaises(LoadError) as caught:
+                load_approved_bundle(self.bundle, client=api)
+
+        audit_text = next(audit_dir.glob("*.json")).read_text(encoding="utf-8")
+        self.assertNotIn(credential, str(caught.exception))
+        self.assertNotIn(credential, audit_text)
+        self.assertIn("[REDACTED]", audit_text)
+        self.assertEqual(transport.call_count, 2)
+
+    # L-REG11 - Read-only retry limit
+    def test_read_only_retry_limit_is_exact(self):
+        response = HttpResponse(503, b'{"code":"PGRST000","message":"unavailable"}', {})
+        transport = Mock(return_value=response)
+        api = SupabaseApiClient(
+            "https://unit-test.supabase.co", "sb_secret_unit_test", transport=transport
+        )
+        with patch("pipeline.loading.supabase_client.time.sleep"):
+            with self.assertRaises(SupabaseApiError) as caught:
+                api.rpc("pipeline_load_preflight", {}, read_only=True, max_retries=3)
+        self.assertEqual(caught.exception.code, "PGRST000")
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(transport.call_count, 3)
+
+    # L-REG12 - Maximum loading duration boundary
+    def test_maximum_loading_duration_boundary(self):
+        for elapsed, should_fail in (
+            (Decimal("29.999"), False),
+            (Decimal("30"), False),
+            (Decimal("30.001"), True),
+        ):
+            with self.subTest(elapsed_seconds=elapsed):
+                if should_fail:
+                    with self.assertRaisesRegex(TimeoutError, "duration limit"):
+                        check_duration(
+                            elapsed_seconds=elapsed,
+                            max_duration_seconds=Decimal("30"),
+                        )
+                else:
+                    check_duration(
+                        elapsed_seconds=elapsed,
+                        max_duration_seconds=Decimal("30"),
+                    )
+
+    # L-REG13 - Direct PostgreSQL URL rejection
+    def test_direct_postgresql_url_is_rejected(self):
+        with self.assertRaisesRegex(LoadError, "no longer supported"):
+            load_approved_bundle(self.bundle, database_url="postgresql://not-used")
+
+    # L-TC01 - Successful Data Preparation for Loading
+    def test_l_tc01_successful_data_preparation(self):
+        payload = expected_rpc_payload(self.context)
+        self.assertEqual(set(payload["datasets"]), EXPECTED_DATASETS)
+        assert_expected_records(self, payload["datasets"])
+        self.assertEqual(payload["pipeline_run_id"], "TEST_SQA_LOAD_001")
+        self.assertEqual(payload["transformation_run_id"], self.context["transformation_run_id"])
+        price = payload["datasets"]["market_price_reports"][0]
+        self.assertEqual(price["expires_at"], "2026-11-30T12:00:00+00:00")
+        self.assertEqual(price["price_age_days"], 13)
+        self.assertEqual(price["price_cache_status"], "EXPIRED")
+        self.assertEqual(payload["datasets"]["expenses"][0]["source_record"]["amount"], "10.50")
+        self.assertEqual(payload["datasets"]["expenses"][1]["source_record"]["amount"], "5.00")
+
+    # L-REG14 - Deterministic fixture clock
+    def test_transformed_fixture_uses_deterministic_default_clock(self):
+        bundle = make_transformed_bundle(
+            self.root / "deterministic-clock",
+            run_id="TEST_SQA_FIXED_CLOCK_001",
+        )
+        metadata = json.loads((bundle / "transformation_metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["transformation_end"], "2026-12-12T23:59:59Z")
 
 
 if __name__ == "__main__":
