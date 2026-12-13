@@ -288,142 +288,93 @@ A new load attempt for the same snapshot classifies matching identities as exist
 
 ## 4. Pre-Load Validation Checks
 
-Pre-load validation is performed before the Python loading module (`pipeline.load`) writes data to the PostgreSQL `prepapig_etl` schema. The checks confirm that the database is ready and that the incoming transformed files are complete, approved, and compatible with the target tables.
-
-For each check, the table identifies the **Check Name**, **Target**, **Purpose**, **Validation Criteria**, and **Severity**. A **Critical** failure stops the load. A **Non-critical** warning is recorded and reviewed.
-
-## 4. Pre-Load Validation Checks
-
-Critical failures stop loading. The following table distinguishes actual input checks from required but pending target checks.
-
-| Check name | Target | Purpose | Passing criterion | Severity / status |
+| Check Name | Target | Purpose | Validation Criteria | Severity |
 |---|---|---|---|---|
-| Connection and permissions | PostgreSQL | Confirm access | Connection succeeds; required grants from Section 1.5 verified | Critical; connection and schema/table privilege preflight implemented. Verify each required privilege independently: the comma-separated privilege test can succeed when only one listed privilege is held |
-| Target schema match | Ten required tables and `load_runs` | Prevent incompatible writes | All required columns/types/constraints match approved DDL | Critical; schema, table and column presence checked for seven data tables plus audit; exact types, constraints and indexes not checked by preflight |
-| Approved handover | Metadata and log | Prevent unapproved loads | PASS and APPROVED, zero quarantined rows, matching safe run IDs and folder name; exactly one log row | Critical; implemented |
-| Input completeness | Ten CSVs and two control files | Prevent partial bundle | All required files readable and required headers present | Critical; seven CSVs and two control files checked; three additional CSV checks pending |
-| Input counts | Metadata and CSVs | Detect missing rows | Every detail and summary count equals approved metadata | Critical; detail counts checked only when supplied; summary metadata comparison pending |
-| Detail identifiers | Four detail CSVs | Prevent duplicate or malformed IDs | Nonblank valid UUIDs; zero duplicate trimmed IDs; unique nonblank trimmed batch codes | Critical; implemented (canonical UUID duplicate checking not explicit) |
-| Parent references | Detail CSVs | Prevent orphan facts | Every required child batch reference matches incoming parent; NULL allowed only for expenses | Critical; implemented |
-| Summary run identity | Three summary CSVs | Prevent mixed runs | Every summary pipeline ID equals bundle ID | Critical; implemented; full window validation pending |
-| Summary arithmetic | Detail and summary CSVs | Confirm approved totals | Feed sums by batch, assigned expense sums by batch, NULL-batch expense sums and counts by type match | Critical; implemented before writes; duplicate summary keys can be masked by dictionary construction |
-| Type compatibility | CSV values | Prevent malformed writes | UUID, finite two-decimal numeric, integer, ISO date/time and timezone-aware timestamp conversions succeed | Critical; partly during insertion transaction, not complete preflight |
-| Duplicate/concurrent batch | Run ledger and lock | Prevent conflicting writes | No concurrent writer for same run; completed run eligible for explicit replacement | Critical; transaction-scoped same-run advisory lock implemented; scheduler noOverlap limited to one process |
-| Financial input validation | Three additional CSVs and metadata | Verify financial lineage | Market IDs unique; counts match metadata; one revenue row per active batch and one profit row; matching run/window, valid nullable market references and preserved estimate/approval status | Critical; pending loader implementation |
-| Financial arithmetic | Revenue, profit, expenses and market reports | Verify estimates | Eligible revenue equals recorded `current_weight` (already total batch weight; do not multiply by pig count again) × price bounds; profit equals eligible revenue totals minus all recorded expenses; margin matches profit/revenue when nonzero; verify currency, location, cache and financial approval | Critical; pending loader implementation |
-| Storage availability | Destination and audit disk | Prevent disk exhaustion | Proposed: free capacity ≥ estimated data, index, WAL and audit growth plus approved safety reserve | Critical; no threshold, estimate or automated check implemented |
+| API authentication and RPC permissions | Supabase | Prevent invalid or incomplete loading: api authentication and rpc permissions | Authorized read-only preflight succeeds | Critical |
+| Schema compatibility | Ten tables and ledger | Prevent invalid or incomplete loading: schema compatibility | Required schema contract, types and applicable constraints/permissions match | Critical |
+| Approved handover | Metadata and log | Prevent invalid or incomplete loading: approved handover | PASS / APPROVED, matching identifiers, zero quarantined rows | Critical |
+| File completeness | Ten CSVs and two control files | Prevent invalid or incomplete loading: file completeness | Readable files and required headers | Critical |
+| Record counts | CSVs and metadata | Prevent invalid or incomplete loading: record counts | Counts match supplied required handover counts | Critical |
+| Identity and types | Detail and summary rows | Prevent invalid or incomplete loading: identity and types | Valid UUIDs, dates, numeric values, required fields and unique keys | Critical |
+| Parent references | Child and financial rows | Prevent invalid or incomplete loading: parent references | Same-run references resolve; allowed NULLs preserved | Critical |
+| Summary reconciliation | Feed and expense details/summaries | Prevent invalid or incomplete loading: summary reconciliation | Totals and unassigned expense counts match | Critical |
+| Financial lineage and arithmetic | Market and financial outputs | Prevent invalid or incomplete loading: financial lineage and arithmetic | Required references, values and approval policy satisfy current contract | Critical |
+| Operational policy | Configured capacity and duration | Prevent invalid or incomplete loading: operational policy | Required values supplied and capacity covers estimated requirement plus reserve | Critical |
+| Duplicate batch / rerun | Run ledger and run-scoped target rows | Prevent duplicate totals | Same-run classification is performed before writes within the locked transaction; existing identities are excluded from insertion and only obsolete rows are deleted. A prior SUCCESS does not prohibit an authorized rerun. | Critical |
+| Concurrent load | RPC lock | Prevent invalid or incomplete loading: concurrent load | Same-run writes serialized | Critical |
 
-The loader rejects invalid bundles as a whole. Transformation quarantine must be resolved upstream. A pre-load failure does not authorize partial writes. Required pending checks must be implemented or performed and recorded by an authorized operator before claiming Lab 5 compliance.
+Integer schema metadata must recognize PostgreSQL `integer` precision 32 and scale 0. A failed critical check prevents data insertion. Financial evidence warnings may permit storage but require publication HOLD under existing policy. Do not treat provisional financial values as approved.
+
 
 ## 5. Post-Load Validation and Reconciliation
 
-The current loader validates input summary arithmetic and performs transactional writes. `_reconcile_loaded_rows()` reads all persisted columns for the selected run in each of the seven supported tables, compares typed row multisets including canonical JSON source records against the approved bundle, and raises `LoadError` on mismatch before commit. This verifies row counts and values, with database constraints enforcing keys and relationships. Separate SQL aggregate readback is not implemented; matching detail and summary rows together with pre-load arithmetic provides reconciliation. The following criteria cover all ten required tables; the three additional tables and full window validation remain pending.
+The RPC checks persisted rows against the submitted bundle before successful completion. The following are acceptance criteria; exact implemented checks must be confirmed against the current contract and RPC.
 
-| Check name | Target | Purpose | Passing criterion | Severity |
+| Check Name | Target | Purpose | Validation Criteria | Severity |
 |---|---|---|---|---|
-| Record reconciliation | Ten required tables (seven implemented) | Account for all received rows | Received = loaded + rejected per table; approved successful run has zero rejected | Critical |
-| Target row count | Each data table | Detect missing/extra rows | Target count for run = approved CSV count | Critical |
-| Key uniqueness | Detail and summary keys in Section 2 | Prevent duplicates | Duplicate groups = 0 | Critical |
-| Referential integrity | Child and batch summary tables | Prevent orphan facts | Non-null references match same-run parent; permitted NULL expenses preserved | Critical |
-| Required fields | All target tables | Confirm completeness | Required-field NULL count = 0 | Critical |
-| Feed reconciliation | `feed_records`, `feed_summary` | Confirm quantity | Input and target sums match exactly by batch and run; summary equals detail sum | Critical |
-| Batch expense reconciliation | `expenses`, `expense_summary` | Confirm assigned expense totals | Input and target sums match by batch/run; summary equals non-null-batch detail sum | Critical |
-| Farm expense reconciliation | `expenses`, `farm_expense_summary` | Confirm unassigned expenses | Input and target sums and record counts match by expense type for NULL-batch rows | Critical |
-| Market-price reconciliation | `market_price_reports` | Verify market evidence | Counts, IDs, price bounds, dates, cache/status and source provenance match approved CSV | Critical; pending |
-| Revenue reconciliation | `batch_revenue_summary` | Verify batch estimates | One row per active batch; eligible revenue bounds match weight × price; references and statuses match approved CSV | Critical; pending |
-| Profit reconciliation | `estimated_profit` | Verify farm estimates | One row; eligible revenue totals, all recorded expenses, profit bounds and margins reconcile; preserve NULL unavailable estimates and independent financial approval | Critical; pending |
-| Window and lineage | Ten required tables | Prevent mixed runs | Run IDs match approved metadata; summary windows match handover | Critical |
-| Error review | Audit and database results | Detect interruptions and constraint failures | No unresolved critical errors; transaction outcome known | Critical |
+| All ten datasets reconciliation | All ten datasets | Confirm persisted All ten datasets integrity | Counts and persisted typed values match the approved bundle | Critical |
+| Detail and summary keys reconciliation | Detail and summary keys | Confirm persisted Detail and summary keys integrity | No duplicate run-scoped keys | Critical |
+| Child records reconciliation | Child records | Confirm persisted Child records integrity | Same-run referential integrity and required fields preserved | Critical |
+| feed_summary reconciliation | `feed_summary` | Confirm persisted feed_summary integrity | Feed quantities reconcile with detail by batch | Critical |
+| expense_summary reconciliation | `expense_summary` | Confirm persisted expense_summary integrity | Assigned expenses reconcile by batch | Critical |
+| farm_expense_summary reconciliation | `farm_expense_summary` | Confirm persisted farm_expense_summary integrity | NULL-batch expense amounts and counts reconcile by type | Critical |
+| market_price_reports reconciliation | `market_price_reports` | Confirm persisted market_price_reports integrity | Price evidence, provenance, dates and statuses preserved | Critical |
+| batch_revenue_summary reconciliation | `batch_revenue_summary` | Confirm persisted batch_revenue_summary integrity | Eligible standing-value estimates and references preserved | Critical |
+| estimated_profit reconciliation | `estimated_profit` | Confirm persisted estimated_profit integrity | Revenue bounds, recorded expenses, profit, margins and approval preserved | Critical |
+| Identity classification reconciliation | All ten datasets | Verify write classification | New and existing identity arrays partition incoming identities; inserted and updated counts match their respective arrays | Critical |
+| Audit reconciliation | Audit | Confirm persisted Audit integrity | Outcome known; no unresolved critical error | Critical |
 
-For replacement, `records_loaded` means committed rows for the selected run, not cumulative inserts across retries. On successful replacement, all received rows are inserted and no rows are updated in place. On rollback, zero new rows are committed; previously committed rows may remain and must not be counted as the failed attempt's loaded rows. Transformation-rejected records never received by loading are excluded. Current `row_counts` are calculated from input counts; on SUCCESS the seven supported tables have passed readback and committed, but counts are not separately recorded as readback metrics. Individual inserted/updated/rejected metrics are not currently logged.
+Records received = records loaded + records rejected; records loaded = records inserted + records updated. For a successful classified snapshot load, received = inserted + updated + rejected, with rejected zero. Inserted equals the number of new identities and updated equals the number of existing identities for each dataset. The receipt must contain both identity arrays for all ten datasets, including empty datasets. Obsolete-row deletions are not incoming records and are not counted as inserts or updates. A rolled-back attempt must not count previous committed rows as its own inserts. Transformation-rejected rows were never received by loading. Financial totals are verified, not recalculated as new business transformations. Total farm expenses include both assigned and unassigned expenses; the general farm expense summary alone is not the farm total.
 
-Example manual readback (replace the example ID with the actual approved run; repeat count for all ten required tables once implemented):
-
-```sql
-SELECT count(*) FROM prepapig_etl.feed_records
-WHERE pipeline_run_id = 'PREPAPIG_EXAMPLE';
-
-SELECT batch_id, sum(quantity_kg) AS total_feed_kg
-FROM prepapig_etl.feed_records
-WHERE pipeline_run_id = 'PREPAPIG_EXAMPLE'
-GROUP BY batch_id;
-
-SELECT expense_type, count(*) AS record_count, sum(amount) AS total_expense
-FROM prepapig_etl.expenses
-WHERE pipeline_run_id = 'PREPAPIG_EXAMPLE' AND batch_id IS NULL
-GROUP BY expense_type;
-```
-
-Compare these results with the approved CSVs and summary tables. These queries are validation only, not new business transformations. They have not been executed against a database. Record PASS/FAIL per check and use Section 8 for acceptance. A current loader `SUCCESS` receipt indicates successful readback and commit for seven supported tables only; it does not establish full ten-table acceptance.
 
 ## 6. Load Metadata and Log Specification
 
-### 6.1 Required metadata fields
+### 6.1 Metadata fields
 
-Examples below are illustrative formats, not actual execution results.
+| Field | Purpose | Example value or format |
+|---|---|---|
+| `load_run_id` | Unique attempt | `LOAD_20261212_134934_c00be5fd` |
+| `pipeline_run_id` | ETL batch and snapshot scope | `PREPAPIG_20261211_111437_a19092f4` |
+| `transformation_run_id` | Linked transformation | `TRN_20261211_111440_fa4f58fe` |
+| `batch_ids` | Pig batch identifiers, not ETL run ID | JSON array of UUID strings |
+| `window_start`, `window_end` | Handover window | ISO 8601 timestamp or NULL |
+| Target table name | Key in per-table count maps, not a separate ledger column | `expenses` |
+| `started_at`, `ended_at` | Attempt timing | ISO 8601 timestamps |
+| `duration_seconds` | Reported transaction duration | `0.131` |
+| `status`, `load_status` | Execution outcome; load_status is receipt alias | `SUCCESS` |
+| `load_type` | Write strategy | `RUN_SCOPED_CLASSIFIED_SNAPSHOT_UPSERT` (current; historical example below predates migration 005) |
+| `row_counts`, `records_received` | Per-table input counts | `{"expenses":50}` |
+| `records_inserted` | Committed inserted rows | `{"expenses":50}` |
+| `records_updated` | Updated rows | `{"expenses":0}` |
+| `record_classification` | Per-dataset existing/new identity arrays | JSON object covering all ten datasets on success |
+| `records_rejected` | Received but not written | `{"expenses":0}` |
+| `pre_load_result`, `post_load_result` | Validation outcomes | `PASS` |
+| `financial_approval_status` | Financial approval | `NOT_APPROVED` |
+| `publication_status` | Publication gate | `HOLD` |
+| `operational_policy_status` | Policy readiness | `CONFIGURED` |
+| `error_code`, `error_message` | Sanitized error details | NULL, empty string on success |
+| `retryable` | Receipt retry classification | `false` |
+| `load_code_version` | Configured version | `unknown` if not configured |
+| `bundle_dir` | Local audit input lineage when present | Run folder path |
 
-| Field | Purpose | Example / format | Current status |
-|---|---|---|---|
-| `pipeline_run_id` | ETL batch lineage/replacement scope | `PREPAPIG_EXAMPLE` | Local and database |
-| `transformation_run_id` | Linked transformation | `TRN_EXAMPLE` | Local and database |
-| `load_run_id` | Unique attempt | `LOAD_20261115_040002_ab12cd34` | Local and database |
-| ETL `batch_id` | Batch identity | Same as pipeline run ID under proposed mapping | No separate field |
-| `window_start`, `window_end` | Batch date range | ISO-8601 timestamps | Transformation metadata/summary CSV; not load audit |
-| `table_name` | Identify target | `feed_records` | Keys in `row_counts`; no separate per-table record |
-| `load_type` | Identify write strategy | `RUN_SCOPED_REPLACEMENT` | Not logged |
-| `started_at`, `ended_at` | Attempt timestamps | UTC ISO-8601 | Local and database |
-| `load_status` / database `status` | Attempt result | `SUCCESS` / `FAILED` | Implemented |
-| `row_counts` | Received rows per data table | `{"feed_records": 195}` | Seven supported files only; extend to all ten |
-| `financial_approval_status` | Independent financial publication gate | `APPROVED` / `NOT_APPROVED` | Present in transformation metadata; not recorded by loader |
-| `records_inserted` | Committed inserted rows | `195` | Not separately logged |
-| `records_updated` | In-place updated rows | `0` for replacement | Not separately logged |
-| `records_rejected` / failed | Received rows not committed by attempt | `0` for successful attempt | Not separately logged |
-| `pre_load_result` | Validation outcome | `PASS` / `FAIL` | No separate field |
-| `post_load_result` | Readback outcome | `PASS` / `FAIL` | Readback implemented; no separate audit field |
-| `error_message` | Failure explanation | Sanitized text or empty string | Implemented |
-| `error_code` | Structured failure code | SQLSTATE or application code | Not separately logged |
-| `duration_seconds` | Elapsed load time | End minus start | Derivable; not separately logged |
-| `load_code_version` | Trace code version | Git commit or release tag | Not logged; no verified version |
-| `bundle_dir` | Input location | Run-specific path | Local audit only |
+Local audit JSON defaults to `data/logs/load/audit/` (override `PIPELINE_LOAD_LOG_DIR`). Remote ledger: `prepapig_etl.load_runs`. Local audit is attempted even when the API is unavailable. Scheduler audit is separate. Use identifiers and windows for lineage, timestamps and counts for monitoring, errors for troubleshooting, and the attempt ID for recovery and audit. Never record secrets.
 
-### 6.2 Storage and status
+### 6.2 Reported execution evidence
 
-Local JSON audit: `data/logs/load/audit/<load_run_id>.json`, relative to the working directory by default; override with `PIPELINE_LOAD_LOG_DIR`. Database audit: `prepapig_etl.load_runs`, requires application of supplied migration. The local audit uses a temporary file and atomic replacement. A success audit row is written within the data transaction. If local audit writing fails after commit, a warning is printed and the database success record remains. Failure auditing is best effort; database failure records are attempted only when a destination and known pipeline ID are available. A failed bundle inspection can leave IDs `unknown` and counts empty.
-
-Scheduler audit: `<data-dir>/logs/scheduler/runs.jsonl`, override `PREPAPIG_SCHEDULER_LOG`. It records scheduler ID, mode, stage results, failure stage, linked run IDs, retry reference, timestamps and sanitized error. It is separate from load audit.
-
-### 6.3 Monitoring, troubleshooting, auditing, lineage and recovery
-
-Use timestamps and statuses to monitor execution, error messages and failed stage to troubleshoot, attempt IDs and row counts to audit, pipeline/transformation IDs and bundle path to trace lineage, and the approved bundle to recover a failed load. Compare audit receipts with database readback before publishing reports. Error sanitization redacts common credential patterns and limits message length; operators must still protect logs and avoid exposing connection strings. The loader does not implement load-level WARNING or MANUAL REVIEW statuses.
+The user reported API preflight PASS and load `LOAD_20261212_134934_c00be5fd` for pipeline run `PREPAPIG_20261211_111437_a19092f4` on December 12, 2026. The receipt reported SUCCESS, pre/post-load PASS, financial NOT_APPROVED and publication HOLD. Received and inserted counts matched for all ten datasets: pig batches 5, feed records 149, vaccination records 45, expenses 50, market reports 1, feed summaries 5, expense summaries 5, general farm expense summaries 0, batch revenue summaries 5, estimated profit 1 (266 total). This is historical user-reported evidence under the previous replacement strategy, not a fresh independent database reconciliation. A later full run `PREPAPIG_20261212_223917_26d25b38` with transformation `TRN_20261212_223957_485a1bde` reported preflight PASS after migration 005, pre/post-load PASS and duration 0.207 seconds. Its dashboard displayed provisional profit PHP 247,850–253,250, estimated revenue PHP 336,600–342,000 and expenses PHP 88,750. The complete insertion receipt and actual rerun reconciliation remain to be verified.
 
 ## 7. Log Retention, Rejected Data, and Access
 
-### Historical Direct-PostgreSQL Implementation Note — Superseded
+These are proposed manual policies requiring project-lead approval; automated retention is not verified.
 
-The following paragraphs are retained for project-history context only. Their Psycopg/DSN instructions and status are stale and must not be used; Section 10 below describes the current REST/RPC implementation. No live destination operation is verified.
-
-The entire failed bundle is retained for investigation; do not silently discard or automatically reload rejected records. Transformation quarantine is managed upstream and is not a load-generated rejected-row file.
-
-| Role | Read | Write | Delete |
+| Record and location | Retention | Justification | Read / write / delete responsibility |
 |---|---|---|---|
-| Runtime loader | Approved bundle and required target information | Run-scoped target data and audit | Selected run data only; no routine audit deletion |
-| ETL administrator / developer | Authorized bundle and audit | Approved technical records and recovery actions | Approved cleanup only after retention |
-| Database administrator | Authorized target and backup data | Grants, schema and backups | Authorized database/backup maintenance |
-| Project lead | Audit and review results | Approval and escalation records | Approves retention-based deletion |
-| Downstream reporting users | Approved reporting data only | None | None |
+| Local load audit: `data/logs/load/audit/` or configured override | 90 days minimum | Troubleshooting and retry recovery | Authorized operator reads; loader writes; administrator deletes after approval |
+| Remote `prepapig_etl.load_runs` | One year minimum | Lineage and audit | Authorized backend reads; RPC writes; database administrator controls deletion |
+| Rejected bundle: original transformed run directory and associated audit | 90 days minimum and until resolved | Reproduce failure without re-extraction | Authorized developer reads; upstream stage writes; administrator deletes after approval |
+| Backup/snapshot in approved restricted storage | Per approved backup policy | Major-load recovery | Database administrator manages access and lifecycle |
 
-- The active entry point is `pipeline/load.py` (`python -m pipeline.load`), backed by the modular package under `pipeline/loading/`; migration assets are under `pipeline/loading/migrations/`, and the PostgreSQL driver is declared in `requirements.txt`. `pipeline.transformation.orchestrate` automatically calls the loader for approved bundles by default; `--no-load` skips database writes. The destination must be verified and migrated before use. No live PostgreSQL load is verified.
-- The bundle directory is `pipeline/data/transformed/<pipeline_run_id>/`. It requires ten CSV outputs: the four operational detail files, `market_price_reports_transformed.csv`, `feed_summary.csv`, `expense_summary.csv`, `farm_expense_summary.csv`, `batch_revenue_summary.csv`, and `estimated_profit.csv`, plus transformation metadata and log files.
-- The loader requires matching run IDs, a `PASS` / `APPROVED` handover, zero quarantined rows, all ten required CSV outputs, and matching detail counts when accepted counts are supplied in metadata. It validates detail IDs and references, summary arithmetic, and publication policy before database writes.
-- The loader persists the four operational detail tables and six additional data tables for market prices, feed/expense/farm-expense summaries, batch revenue, and estimated profit. Quality reports and quarantine/audit files remain in the bundle; they are not destination tables.
-- The target contract covers ten run-scoped data tables plus the `load_runs` ledger. Farm-level expenses retain a NULL `batch_id` and are summarized separately. The loader writes `pipeline_run_id`, `transformation_run_id`, typed columns, and original CSV rows in `source_record` JSONB. Migration definitions are present but have not been applied or verified against a live database.
-
-------------------------------------------------------------------------
-
-- `pipeline_run_id` is the loader's replacement scope; `transformation_run_id` identifies the transformation. The loader does not consume a separate `batch_id` or validate a batch reporting window from metadata. Add those fields through the handover, loader, and audit schema only if required by the final project contract.
-- The loader replaces rows for the selected `pipeline_run_id` in one transaction: it deletes that run's summaries and detail rows, then inserts the parent batches, child details, and summaries. Other run IDs are untouched. This is not source-ID upsert behavior. A transaction failure rolls back the replacement and preserves the previously committed rows for that run.
-- The loader rejects an invalid bundle as a whole; it does not write individual rejected rows or maintain row-level inserted, updated, and rejected counts. The `records_received = records_inserted + records_updated + records_rejected` equation must not be presented as an implemented row-level reconciliation.
-- Retries are not automatic inside the loader; use the documented retry command after correcting the cause and revalidating the saved approved extraction. The loader acquires a transaction-scoped lock for same-run replacement.
+Archive expired operational logs with their run IDs if needed for audit. Never delete records before retention expires or while troubleshooting, auditing or recovery requires them. The administrator reviews and records deletion approval; no automatic deletion is claimed. Before major loads, arrange a supported backup or snapshot and verify recovery with the database administrator. Failed atomic writes normally require rollback, not restoration. The loader rejects bundles rather than guaranteeing separate per-row quarantine files.
 
 ### 8.1 Decision rules
 
