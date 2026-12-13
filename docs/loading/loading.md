@@ -2,93 +2,79 @@
 
 ## Objective
 
-The Loading stage accepts only a validated, approved transformation handover. It uses the destination Pipeline Supabase project's HTTPS REST endpoint and a backend-only API key. Python validates and serializes the complete ten-dataset bundle, then calls one database-side RPC. The RPC performs schema/policy checks, run-scoped replacement, insertion, and persisted-row reconciliation within a single PostgreSQL transaction. Normal loading does not use Psycopg, a PostgreSQL DSN, database password, or pooler hostname.
+Load validated, approved transformed PrepAPig data into the Pipeline Supabase PostgreSQL reporting destination (`prepapig_etl`) with completeness, accuracy, traceability and availability for reporting and analysis. Loading uses HTTPS REST RPC, not a direct PostgreSQL driver connection. It is batch-only; streaming, micro-batch and real-time loading are excluded.
 
-The SQL functions are not installed by the loader. Apply and verify the versioned migrations manually as described in the current-implementation section below. This repository has not been connected to the live destination and no migration or load has been executed there.
+**Document status:** Based on `Data-Pipeline (7).zip`, migrations 001–005, the reported December 12 load and dashboard evidence, and the reported passing SQA suites. Live database rollback, fresh installation and rerun behavior have not been independently verified.
 
-This specification follows Lab 5. **Implemented** means behavior present in the supplied source code, not a successful deployment test. **Required / pending** identifies a Lab 5 control not implemented or not verifiable in the supplied repository. Proposed operational policies require team approval. No database execution results are claimed.
-
-> **Document status:** Earlier sections describe target requirements and historical design. For operational setup, commands, and currently implemented behavior, use the current implementation and deployment guide in the final section; it supersedes earlier references to direct PostgreSQL client loading.
+## 1. Load Source and Target Specification
 
 ### 1.1 Load input
 
-The required Stage 3 scope comprises five transformed detail files, three summaries and two financial estimates (ten data files), plus two control files. The current loader supports seven of these data files; the three additional files below are required but pending implementation. The loader consumes the approved transformation bundle at `pipeline/data/transformed/<pipeline_run_id>/` by default. The scheduler permits a different data root through `PIPELINE_DATA_DIR`. Loading does not extract new source records or repeat business transformations.
+The loader consumes `pipeline/data/transformed/<pipeline_run_id>/` (or the configured data root). It does not extract new data or repeat transformation. All ten CSVs and both control files are required; a permitted empty dataset still requires its file and headers.
 
-| Input file | Target / purpose |
+| Input | Target / purpose |
 |---|---|
-| `pig_batches_transformed.csv` | `pig_batches`: parent batch records |
-| `feed_records_transformed.csv` | `feed_records`: feed consumption |
-| `vaccination_records_transformed.csv` | `vaccination_records`: vaccination history |
-| `expenses_transformed.csv` | `expenses`: batch and farm expenses |
-| `market_price_reports_transformed.csv` | `market_price_reports`: market price evidence — pending |
-| `feed_summary.csv` | `feed_summary`: feed totals by pig batch |
-| `expense_summary.csv` | `expense_summary`: expense totals by pig batch |
-| `farm_expense_summary.csv` | `farm_expense_summary`: NULL-batch expenses by expense type, including record counts |
-| `batch_revenue_summary.csv` | `batch_revenue_summary`: estimated revenue range per active batch — pending |
-| `estimated_profit.csv` | `estimated_profit`: farm-level estimated profit range — pending |
-| `transformation_metadata.json` | Approved handover, identifiers, counts and window |
-| `transformation_log.csv` | Exactly one matching transformation run record |
+| `pig_batches_transformed.csv` | `pig_batches` — parent batches |
+| `feed_records_transformed.csv` | `feed_records` — feed events |
+| `vaccination_records_transformed.csv` | `vaccination_records` — vaccination events |
+| `expenses_transformed.csv` | `expenses` — assigned and unassigned expenses |
+| `market_price_reports_transformed.csv` | `market_price_reports` — price evidence |
+| `feed_summary.csv` | `feed_summary` — feed totals by batch |
+| `expense_summary.csv` | `expense_summary` — assigned expense totals |
+| `farm_expense_summary.csv` | `farm_expense_summary` — unassigned expense totals and counts by type |
+| `batch_revenue_summary.csv` | `batch_revenue_summary` — estimated standing value by batch |
+| `estimated_profit.csv` | `estimated_profit` — farm-level financial estimates |
+| `transformation_metadata.json` | Approved handover, lineage, counts and window |
+| `transformation_log.csv` | Matching transformation run record |
 
-The transformation metadata contains `pipeline_run_id`, `transformation_run_id`, `window_start` and `window_end`. The pipeline run ID identifies the ETL batch and is also the replacement scope. A separate ETL `batch_id` is not consumed; the detail field `batch_id` identifies a pig batch, not an ETL execution. The transformation window is carried in metadata and summary CSVs, but the loader does not fully validate or audit it. Example identifier formats: `PREPAPIG_<run-id>`, `TRN_<run-id>`, and ISO-8601 window timestamps. These are formats, not observed executions.
+`pipeline_run_id` identifies the ETL batch and snapshot scope; `transformation_run_id` identifies the transformation. The detail `batch_id` identifies a pig batch, not an independent ETL batch ID. Reporting windows are preserved from the handover and applicable summaries; do not claim additional window validation without verifying the contract. Quality reports and quarantine files are not destination data tables.
+
+#### Actual batch and handover example
+
+The following identifiers and extraction window are taken from the archived `transformation_metadata.json` for this run. Loading results are from the reported successful execution in Section 6.2.
+
+| Field | Actual value |
+|---|---|
+| ETL batch ID / pipeline run ID | `PREPAPIG_20261211_111437_a19092f4` |
+| Transformation run ID | `TRN_20261211_111440_fa4f58fe` |
+| Load attempt ID | `LOAD_20261212_134934_c00be5fd` |
+| Batch window start | `NULL` (no lower bound recorded) |
+| Batch window end | `2026-12-11T11:14:37Z` (19:14:37 Philippine time) |
+| Transformation status | `PASS` |
+| Handover decision | `APPROVED` |
+| Records received / inserted | 266 / 266 |
+| Records updated / rejected | 0 / 0 |
+| Load status | `SUCCESS` |
+
+The null window start is the actual metadata value, not a missing documentation entry. It must not be replaced with an invented date. This extraction window is distinct from the financial reporting period, whose start and end remain unverified. Pig batch UUIDs are separate from the ETL batch identifier.
 
 ### 1.2 Target system
 
 | Item | Specification |
 |---|---|
-| Target | PrepAPig reporting database, separate from the operational Supabase source |
+| Destination | Pipeline Supabase project, configured independently of extraction |
 | DBMS | PostgreSQL |
 | Schema | `prepapig_etl` |
-| Connection | `PIPELINE_DATABASE_URL` environment variable; no credentials in documentation |
-| Purpose | Store approved run-scoped detail and aggregate records and load audit history |
+| Connection | HTTPS REST RPC; backend-only secret or legacy service-role key |
+| Scope | Ten data tables and `load_runs` audit ledger |
 
 ### 1.3 Load method and schedule
 
-The implementation is in `pipeline/transformation/load.py`, using Python, psycopg and parameterized `executemany` inserts. It deletes existing rows for the selected pipeline run and inserts the approved replacement within a transaction. It does not use SQL upsert or truncate entire tables.
+The entry point is `python -m pipeline.load`, backed by `pipeline/loading/`. Python validates and serializes the bundle, calls read-only preflight, then submits one atomic `pipeline_load_bundle` RPC. The Node.js scheduler runs daily according to `PREPAPIG_DAILY_TIME` and `PREPAPIG_TIMEZONE`; actual schedule values must be verified. It stops on a failed stage. The scheduler uses transformation `--no-load` when it owns the separate load stage. Direct transformation orchestration otherwise loads approved bundles by default. Scheduler `noOverlap` applies within one scheduler process; database advisory locks protect cooperating same-run writers.
 
-The Node.js scheduler (`scheduler.js`, node-cron) is configured for **daily** execution at `PREPAPIG_DAILY_TIME` (`HH:MM`) in `PREPAPIG_TIMEZONE` (IANA timezone). No actual clock time or timezone is supplied. Loading follows successful extraction, approved handover and successful transformation. The scheduler stops at the first failed stage and checks the returned load receipt. `noOverlap: true` prevents overlapping scheduled invocations within one scheduler process, not across hosts or manual invocations.
+### 1.4 Scope, order and volume
 
-From the repository root, the actual loader module exposes these commands (requires installed dependencies, a configured separate destination and application of the supplied migration):
+Insert parent batches and market-price evidence before dependent details and financial estimates; insert summaries after their contributing details. Delete only obsolete same-run rows in reverse dependency order; update matching identities and insert new identities in dependency order. The exact insertion order is: `pig_batches`, `market_price_reports`, `feed_records`, `vaccination_records`, `expenses`, `feed_summary`, `expense_summary`, `farm_expense_summary`, `batch_revenue_summary`, `estimated_profit`. The reported run contained 266 records; this is an example, not a fixed batch size. The reported operator-configured duration limit was 300 seconds; confirm the current configuration before execution. All ten datasets participate in one transaction. Expected counts come from the approved handover and CSVs, not fixed sample volumes. The maximum duration is configured through operational policy. A zero-row general farm expense summary is valid when no unassigned expenses exist.
 
-```powershell
-python -m pipeline.load --migrate-only
-python -m pipeline.load pipeline/data/transformed/<pipeline_run_id>
-```
+### 1.5 Limitations and access
 
-Replace the placeholder with the approved run ID. The wrapper `pipeline/load.py`, migration `pipeline/migrations/001_pipeline_load.sql` and root `requirements.txt` are present in the latest archive. Install dependencies with `python -m pip install -r requirements.txt` and apply the migration using an authorized destination administrator. The orchestrator invokes `python -m pipeline.load`. Deployment readiness still requires configuration and successful integration tests; the three additional datasets remain unsupported.
-
-Scheduler commands defined in `package.json` are `npm run validate-schedule`, `npm run schedule` and `npm run retry -- <pipeline_run_id>`.
-
-### 1.4 Scope, order and expected volume
-
-| Order | Table | Expected records |
-|---:|---|---|
-| 1 | `pig_batches` | Accepted pig batch records |
-| 2 | `feed_records` | Accepted feed records |
-| 3 | `vaccination_records` | Accepted vaccination records |
-| 4 | `expenses` | Accepted expense records |
-| 5 | `feed_summary` | Feed summary CSV rows |
-| 6 | `expense_summary` | Batch expense summary CSV rows |
-| 7 | `farm_expense_summary` | Farm expense summary CSV rows |
-| 8 | `market_price_reports` | Accepted market price records — pending |
-| 9 | `batch_revenue_summary` | One row per active batch — pending |
-| 10 | `estimated_profit` | One farm-level row — pending |
-| 11 | `load_runs` | One success audit row per successful attempt |
-
-Detail counts are obtained from `counts.<table>.accepted_records` in transformation metadata when present; the loader compares them to CSV counts. Summary counts are available in `summary_rows` in transformation metadata, but the loader currently counts summary CSV rows without comparing that metadata field. No fixed record volume is assumed. The required completion window is not configured or enforced; the team must set a measurable maximum duration based on representative load tests. No measured load duration is supplied.
-
-Market-price reports, batch-revenue summaries and estimated profit are required in the expanded Stage 3 scope but are not supported by the current loader. Quality reports and quarantine files remain outside the data-table scope. The first seven entries above reflect existing insertion order; entries 8–10 are proposed additions. Financial approval is independent of transformation approval. A manually approved quarantined bundle is not eligible for the current loader.
-
-### 1.5 Limitations, assumptions and access
-
-The runtime account is the account configured in `PIPELINE_DATABASE_URL`; its actual role name and grants are not supplied. Required least-privilege grants are CONNECT to the destination, USAGE on the schema, INSERT and DELETE on the seven data tables, INSERT on `load_runs`, and SELECT for validation and reporting checks. Migration privileges belong to a separately authorized administrator. The expanded scope additionally requires INSERT, DELETE and validation SELECT on the three proposed tables. UPDATE is not required for the current replacement algorithm. Actual grants must be verified. Target storage, database availability, locks and single-writer operation are deployment dependencies. The loader enforces a transaction-scoped advisory lock for the same pipeline run; storage capacity is not checked.
+The destination must have compatible migrations and authorized RPC execution. The service-role credential is elevated and must remain backend-only. Do not grant public access or relax RLS. Storage inputs are operator-supplied, not live capacity measurements. Retention and backup policies require approval. See Appendix A for setup.
 
 ## 2. Target Tables and Column Specification
 
-The seven supported data tables and audit table are defined in `pipeline/migrations/001_pipeline_load.sql`. The specifications below distinguish actual migration definitions from proposed definitions for the three pending tables. The migration has not been applied or verified against a live database in this review.
+### 2.1 Table classification, purpose and keys
 
-### 2.1 Table classification, purpose and proposed keys
-
-| Table | Type | Purpose / reason for inclusion | Key (actual for supported tables; proposed otherwise) | Foreign key |
+| Table | Type | Purpose / reason for inclusion | Key | Foreign key |
 |---|---|---|---|---|
 | `pig_batches` | Dimension-like parent | Batch attributes and parent relationships | `(pipeline_run_id, id)` | None |
 | `feed_records` | Fact/detail | Feed consumption events | `(pipeline_run_id, id)` | `(pipeline_run_id, batch_id)` → `pig_batches` |
@@ -97,16 +83,16 @@ The seven supported data tables and audit table are defined in `pipeline/migrati
 | `feed_summary` | Aggregate | Feed totals per batch/run | UNIQUE `(pipeline_run_id, batch_id, window_start, window_end)`; no PK | Same-run pig batch |
 | `expense_summary` | Aggregate | Batch expense totals per run | UNIQUE `(pipeline_run_id, batch_id, window_start, window_end)`; no PK | Same-run pig batch |
 | `farm_expense_summary` | Aggregate | Farm expense totals and counts per category/run | UNIQUE `(pipeline_run_id, expense_type, window_start, window_end)`; no PK | None |
-| `market_price_reports` | Fact/detail (pending) | Market price evidence | `(pipeline_run_id, id)` | None |
-| `batch_revenue_summary` | Financial estimate (pending) | Revenue range per active batch | `(pipeline_run_id, batch_id)` | Same-run batch and nullable market report reference |
-| `estimated_profit` | Financial estimate (pending) | Farm-level profit range | `pipeline_run_id` | Nullable same-run market report reference |
+| `market_price_reports` | Fact/detail | Market price evidence | `(pipeline_run_id, id)` | None |
+| `batch_revenue_summary` | Financial estimate | Revenue range per active batch | `(pipeline_run_id, batch_id)` | Same-run batch and nullable market report reference |
+| `estimated_profit` | Financial estimate | Farm-level profit range | `pipeline_run_id` | Nullable same-run market report reference |
 | `load_runs` | Audit/control | Trace load attempts and failures | `load_run_id` | None; failed attempts may use unknown identifiers |
 
 ### 2.2 Column contract
 
-All seven currently supported data tables receive `pipeline_run_id` (TEXT), `transformation_run_id` (TEXT) and `source_record` (JSONB). All four detail tables also receive `id` (UUID) and `created_at` (TIMESTAMPTZ). The loader preserves the original CSV row as JSONB, converts UUIDs, dates, times, timestamps and decimals, and supplies run identifiers explicitly.
+All ten data tables receive `pipeline_run_id` (TEXT), `transformation_run_id` (TEXT) and `source_record` (JSONB). The four operational detail tables also receive `id` (UUID) and `created_at` (TIMESTAMPTZ). The loader preserves the original CSV row as JSONB, converts UUIDs, dates, times, timestamps and decimals, and supplies run identifiers explicitly.
 
-| Table | Actual migration columns (NOT NULL unless marked nullable) |
+| Table | Baseline migration columns (NOT NULL unless marked nullable) |
 |---|---|
 | `pig_batches` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `id UUID NOT NULL`; `batch_code TEXT NOT NULL`; `pig_count INTEGER NOT NULL`; `breed TEXT` (nullable); `start_weight NUMERIC(12, 2)` (nullable); `current_weight NUMERIC(12, 2)` (nullable); `date_acquired DATE` (nullable); `status TEXT` (nullable); `created_at TIMESTAMPTZ NOT NULL`; `weight_change NUMERIC(12, 2)` (nullable); `source_record JSONB NOT NULL` |
 | `feed_records` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `id UUID NOT NULL`; `batch_id UUID NOT NULL`; `feed_type TEXT NOT NULL`; `quantity_kg NUMERIC(12, 2) NOT NULL`; `feeding_date DATE NOT NULL`; `feeding_time TIME` (nullable); `notes TEXT` (nullable); `created_at TIMESTAMPTZ NOT NULL`; `source_record JSONB NOT NULL` |
@@ -115,73 +101,190 @@ All seven currently supported data tables receive `pipeline_run_id` (TEXT), `tra
 | `feed_summary` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `batch_id UUID NOT NULL`; `total_feed_kg NUMERIC(14, 2) NOT NULL`; `window_start TEXT NOT NULL DEFAULT ''`; `window_end TEXT NOT NULL DEFAULT ''`; `source_record JSONB NOT NULL` |
 | `expense_summary` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `batch_id UUID NOT NULL`; `total_expense NUMERIC(14, 2) NOT NULL`; `window_start TEXT NOT NULL DEFAULT ''`; `window_end TEXT NOT NULL DEFAULT ''`; `source_record JSONB NOT NULL` |
 | `farm_expense_summary` | `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `expense_type TEXT NOT NULL`; `record_count INTEGER NOT NULL`; `total_expense NUMERIC(14, 2) NOT NULL`; `window_start TEXT NOT NULL DEFAULT ''`; `window_end TEXT NOT NULL DEFAULT ''`; `source_record JSONB NOT NULL` |
-| `load_runs` | `load_run_id TEXT PRIMARY KEY`; `pipeline_run_id TEXT NOT NULL`; `transformation_run_id TEXT NOT NULL`; `status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'FAILED'))`; `started_at TIMESTAMPTZ NOT NULL`; `ended_at TIMESTAMPTZ` (nullable); `row_counts JSONB NOT NULL DEFAULT '{}'::jsonb`; `error_message TEXT NOT NULL DEFAULT ''` |
 
 Detail UUIDs and timezone-aware `created_at` timestamps are required by the loader. All expected detail CSV headers must exist even when a value is optional. Decimal parsing requires finite values with no more than two decimal places. It does not independently enforce every business range or nonnegative rule.
 
-### 2.2a Required additional table columns (pending implementation)
+### 2.2a Exact market-price, financial and audit columns
 
-The following columns are derived from `transform.py` and `business_rules.py`. Types and keys are proposed destination specifications, not deployed DDL. Each table also requires `pipeline_run_id`, `transformation_run_id` (TEXT) and `source_record` (JSONB). Preserve blank unavailable estimates as NULL, not zero; preserve provenance, status and quality indicators.
+The following definitions are taken from migrations 001 and 002. Columns without NOT NULL are nullable; defaults are shown explicitly.
 
-| Table | Source columns grouped by proposed SQL type |
+#### `market_price_reports`
+
+| Column | SQL definition |
 |---|---|
-| `market_price_reports` | UUID: `id`; TEXT: `location`, `price_unit`, `reported_location`, `summary`, `confidence`, `sources`, `status`, `error_message`, `price_classification`; NUMERIC: `price_min`, `price_max`; DATE: `reported_date`; TIMESTAMPTZ: `checked_at`, `expires_at`, `created_at` |
-| `estimated_profit` | TIMESTAMPTZ: `window_start`, `window_end`; TEXT: `currency`, `currency_evidence`, `farm_location`, `farm_location_source`, `location_match_status`, `market_price_cache_status`, `expense_scope`, `expense_coverage_status`, `market_price_location`, `market_price_unit`, `market_price_confidence`, `market_price_classification`, `market_price_status`, `market_price_summary`, `market_price_sources`, `financial_context_provenance`, `financial_context_validation_status`, `estimation_status`, `approval_status`, `quality_indicators`; INTEGER: `market_price_age_days`, `active_batch_count`, `eligible_batch_count`, `ineligible_batch_count`, `expense_record_count`; DATE: `expense_observed_start_date`, `expense_observed_end_date`, `market_price_report_date`, `reporting_period_start`, `reporting_period_end`; NUMERIC: `total_estimated_revenue_min`, `total_estimated_revenue_max`, `total_recorded_expenses`, `estimated_profit_min`, `estimated_profit_max`, `profit_margin_min_percent`, `profit_margin_max_percent`, `market_price_min_per_kg`, `market_price_max_per_kg`; UUID: `market_price_report_id` |
-| `batch_revenue_summary` | UUID: `batch_id`, `market_price_report_id`; TEXT: `batch_code`, `batch_status`, `weight_basis`, `market_price_location`, `market_price_unit`, `market_price_sources`, `market_price_classification`, `market_price_status`, `market_price_summary`, `market_price_confidence`, `estimate_status`, `quality_indicators`, `farm_location`, `farm_location_source`, `location_match_status`, `market_price_cache_status`; INTEGER: `active_pig_count`, `market_price_age_days`; NUMERIC: `recorded_current_weight_kg`, `total_batch_weight_kg`, `market_price_min_per_kg`, `market_price_max_per_kg`, `estimated_revenue_min`, `estimated_revenue_max`; DATE: `market_price_report_date`; TIMESTAMPTZ: `window_start`, `window_end` |
+| `pipeline_run_id` | `TEXT NOT NULL` |
+| `transformation_run_id` | `TEXT NOT NULL` |
+| `id` | `UUID NOT NULL` |
+| `location` | `TEXT NOT NULL` |
+| `price_min` | `NUMERIC(12, 2)` |
+| `price_max` | `NUMERIC(12, 2)` |
+| `price_unit` | `TEXT NOT NULL` |
+| `reported_date` | `DATE` |
+| `reported_location` | `TEXT` |
+| `summary` | `TEXT NOT NULL` |
+| `confidence` | `TEXT` |
+| `sources` | `TEXT` |
+| `checked_at` | `TIMESTAMPTZ` |
+| `expires_at` | `TIMESTAMPTZ` |
+| `status` | `TEXT NOT NULL` |
+| `error_message` | `TEXT` |
+| `created_at` | `TIMESTAMPTZ NOT NULL` |
+| `price_classification` | `TEXT` |
+| `classification_evidence` | `TEXT` |
+| `classification_source` | `TEXT` |
+| `price_eligibility_reason` | `TEXT` |
+| `price_eligible` | `BOOLEAN` |
+| `price_cache_status` | `TEXT` |
+| `price_age_days` | `INTEGER` |
+| `farm_location_match_status` | `TEXT` |
+| `price_selected_for_estimate` | `BOOLEAN` |
+| `price_selection_reason` | `TEXT` |
+| `source_record` | `JSONB NOT NULL` |
+
+#### `batch_revenue_summary`
+
+| Column | SQL definition |
+|---|---|
+| `pipeline_run_id` | `TEXT NOT NULL` |
+| `transformation_run_id` | `TEXT NOT NULL` |
+| `batch_id` | `UUID NOT NULL` |
+| `batch_code` | `TEXT NOT NULL` |
+| `batch_status` | `TEXT NOT NULL` |
+| `active_pig_count` | `INTEGER NOT NULL` |
+| `recorded_current_weight_kg` | `NUMERIC(14, 2)` |
+| `weight_basis` | `TEXT NOT NULL` |
+| `total_batch_weight_kg` | `NUMERIC(14, 2)` |
+| `market_price_report_id` | `UUID` |
+| `market_price_report_date` | `DATE` |
+| `market_price_location` | `TEXT` |
+| `market_price_unit` | `TEXT` |
+| `market_price_min_per_kg` | `NUMERIC(12, 2)` |
+| `market_price_max_per_kg` | `NUMERIC(12, 2)` |
+| `market_price_sources` | `TEXT` |
+| `market_price_classification` | `TEXT` |
+| `market_price_status` | `TEXT` |
+| `market_price_summary` | `TEXT` |
+| `estimated_revenue_min` | `NUMERIC(16, 2)` |
+| `estimated_revenue_max` | `NUMERIC(16, 2)` |
+| `market_price_confidence` | `TEXT` |
+| `estimate_status` | `TEXT NOT NULL` |
+| `quality_indicators` | `TEXT` |
+| `farm_location` | `TEXT` |
+| `farm_location_source` | `TEXT` |
+| `location_match_status` | `TEXT` |
+| `market_price_cache_status` | `TEXT` |
+| `market_price_age_days` | `INTEGER` |
+| `window_start` | `TIMESTAMPTZ` |
+| `window_end` | `TIMESTAMPTZ` |
+| `source_record` | `JSONB NOT NULL` |
+
+#### `estimated_profit`
+
+| Column | SQL definition |
+|---|---|
+| `pipeline_run_id` | `TEXT NOT NULL` |
+| `transformation_run_id` | `TEXT NOT NULL` |
+| `window_start` | `TIMESTAMPTZ` |
+| `window_end` | `TIMESTAMPTZ` |
+| `currency` | `TEXT NOT NULL` |
+| `currency_evidence` | `TEXT NOT NULL` |
+| `farm_location` | `TEXT NOT NULL` |
+| `farm_location_source` | `TEXT NOT NULL` |
+| `location_match_status` | `TEXT` |
+| `market_price_cache_status` | `TEXT` |
+| `market_price_age_days` | `INTEGER` |
+| `expense_observed_start_date` | `DATE` |
+| `expense_observed_end_date` | `DATE` |
+| `active_batch_count` | `INTEGER NOT NULL` |
+| `eligible_batch_count` | `INTEGER NOT NULL` |
+| `ineligible_batch_count` | `INTEGER NOT NULL` |
+| `total_estimated_revenue_min` | `NUMERIC(16, 2)` |
+| `total_estimated_revenue_max` | `NUMERIC(16, 2)` |
+| `total_recorded_expenses` | `NUMERIC(16, 2) NOT NULL` |
+| `expense_record_count` | `INTEGER NOT NULL` |
+| `expense_scope` | `TEXT NOT NULL` |
+| `expense_coverage_status` | `TEXT NOT NULL` |
+| `estimated_profit_min` | `NUMERIC(16, 2)` |
+| `estimated_profit_max` | `NUMERIC(16, 2)` |
+| `profit_margin_min_percent` | `NUMERIC(12, 2)` |
+| `profit_margin_max_percent` | `NUMERIC(12, 2)` |
+| `market_price_report_id` | `UUID` |
+| `market_price_report_date` | `DATE` |
+| `market_price_location` | `TEXT` |
+| `market_price_unit` | `TEXT` |
+| `market_price_confidence` | `TEXT` |
+| `market_price_classification` | `TEXT` |
+| `market_price_status` | `TEXT` |
+| `market_price_min_per_kg` | `NUMERIC(12, 2)` |
+| `market_price_max_per_kg` | `NUMERIC(12, 2)` |
+| `market_price_sources` | `TEXT` |
+| `market_price_summary` | `TEXT` |
+| `reporting_period_start` | `DATE` |
+| `reporting_period_end` | `DATE` |
+| `financial_context_provenance` | `TEXT` |
+| `financial_context_validation_status` | `TEXT NOT NULL` |
+| `estimation_status` | `TEXT NOT NULL` |
+| `approval_status` | `TEXT NOT NULL` |
+| `quality_indicators` | `TEXT NOT NULL` |
+| `source_record` | `JSONB NOT NULL` |
+
+#### `load_runs`
+
+| Column | SQL definition |
+|---|---|
+| `load_run_id` | `TEXT NOT NULL` |
+| `pipeline_run_id` | `TEXT NOT NULL` |
+| `transformation_run_id` | `TEXT NOT NULL` |
+| `status` | `TEXT NOT NULL CHECK (status IN ('SUCCESS', 'FAILED'))` |
+| `started_at` | `TIMESTAMPTZ NOT NULL` |
+| `ended_at` | `TIMESTAMPTZ` |
+| `row_counts` | `JSONB NOT NULL DEFAULT '{}'::jsonb` |
+| `error_message` | `TEXT NOT NULL DEFAULT ''` |
+| `window_start` | `TIMESTAMPTZ` |
+| `window_end` | `TIMESTAMPTZ` |
+| `load_type` | `TEXT NOT NULL DEFAULT 'RUN_SCOPED_REPLACEMENT'` |
+| `financial_approval_status` | `TEXT NOT NULL DEFAULT 'UNKNOWN'` |
+| `publication_status` | `TEXT NOT NULL DEFAULT 'HOLD'` |
+| `batch_ids` | `JSONB NOT NULL DEFAULT '[]'::jsonb` |
+| `records_received` | `JSONB NOT NULL DEFAULT '{}'::jsonb` |
+| `records_inserted` | `JSONB NOT NULL DEFAULT '{}'::jsonb` |
+| `records_updated` | `JSONB NOT NULL DEFAULT '{}'::jsonb` |
+| `record_classification` | `JSONB NOT NULL DEFAULT '{}'::jsonb` |
+| `records_rejected` | `JSONB NOT NULL DEFAULT '{}'::jsonb` |
+| `pre_load_result` | `TEXT NOT NULL DEFAULT 'NOT_RUN'` |
+| `post_load_result` | `TEXT NOT NULL DEFAULT 'NOT_RUN'` |
+| `error_code` | `TEXT` |
+| `duration_seconds` | `NUMERIC(12, 3)` |
+| `load_code_version` | `TEXT NOT NULL DEFAULT 'unknown'` |
+| `operational_policy_status` | `TEXT NOT NULL DEFAULT 'NOT_CONFIGURED'` |
 
 ### 2.3 Constraints, defaults and indexes
 
-| Control | Actual migration / remaining requirement |
-|---|---|
-| NOT NULL | As specified in Section 2.2; nullable expense batch reference preserved. |
-| UNIQUE / PK | Four detail composite primary keys, unique run/batch code, three summary composite UNIQUE constraints and audit primary key as above. |
-| Foreign keys | Same-run batch references for feed, vaccination, expenses and batch summaries. |
-| CHECK | Audit status restricted to SUCCESS or FAILED. No database CHECK for nonnegative values or window order; transformation rules remain required. |
-| Defaults | Summary windows default to empty text; audit row_counts defaults to empty JSONB and error_message to empty text. |
-| Indexes | `pig_batches_run_idx`, `feed_records_run_batch_idx`, `vaccination_records_run_batch_idx`, `expenses_run_batch_idx`, `load_runs_pipeline_run_idx`, plus indexes backing PK/UNIQUE constraints. No partitioning defined. |
-| Pending tables | Add proposed keys, nullability, checks and indexes for all three additional tables in a future migration. |
+The keys and relationships in Section 2.1 apply to all tables. Migration 002 additionally enforces nonnegative pig counts and weights, feed quantities, expense amounts, summary totals, and audit duration; market price and batch revenue bounds must be nonnegative and ordered when present. Batch revenue active pig counts and estimated profit batch/expense counts must be nonnegative. Financial approval is APPROVED or NOT_APPROVED (audit also allows UNKNOWN); publication is APPROVED or HOLD; audit pre/post validation is PASS, FAIL or NOT_RUN. Audit execution status is SUCCESS or FAILED. Summary window defaults and audit defaults are specified above. No SCD Type 2 columns or partitions are defined.
 
-The replacement/match scope for all seven tables is `pipeline_run_id`. No SCD Type 2 history columns are used. Different runs can preserve separate copies of the same source ID; reports must select appropriate runs rather than sum overlapping copies indiscriminately.
-
-
+Explicit indexes: `pig_batches_run_idx`, `feed_records_run_batch_idx`, `vaccination_records_run_batch_idx`, `expenses_run_batch_idx`, `load_runs_pipeline_run_idx`, `market_price_reports_run_idx`, `batch_revenue_summary_run_idx`. Primary and unique keys also create indexes. All snapshot write operations match `pipeline_run_id`; individual identities use the keys in Section 2.1. Different runs can contain the same source UUID; reports must not sum overlapping runs indiscriminately.
 
 ## 3. Load Strategy and Rules
 
-### 3.1 Load type and write logic
+### 3.1 Write logic
 
-| Table | Load type | Write logic | Replacement scope |
-|---|---|---|---|
-| `pig_batches` | Run-scoped incremental accumulation | Delete selected run, insert approved rows | `pipeline_run_id` |
-| `feed_records` | Same | Delete and insert | `pipeline_run_id` |
-| `vaccination_records` | Same | Delete and insert | `pipeline_run_id` |
-| `expenses` | Same | Delete and insert | `pipeline_run_id` |
-| `feed_summary` | Same | Delete and insert | `pipeline_run_id` |
-| `expense_summary` | Same | Delete and insert | `pipeline_run_id` |
-| `farm_expense_summary` | Same | Delete and insert | `pipeline_run_id` |
-| `market_price_reports` | Proposed run-scoped replacement | Delete and insert — pending | `pipeline_run_id` |
-| `batch_revenue_summary` | Proposed run-scoped replacement | Delete and insert — pending | `pipeline_run_id` |
-| `estimated_profit` | Proposed run-scoped replacement | Delete and insert — pending | `pipeline_run_id` |
-| `load_runs` | Incremental audit | Insert attempt record | New `load_run_id` |
-
-This is a full replacement of one run's contents, not a full database refresh and not source-ID upsert. Other runs are preserved.
+All ten data tables use `RUN_SCOPED_CLASSIFIED_SNAPSHOT_UPSERT`. Under the run-scoped advisory lock, classify incoming identities as existing or new using the target keys in Section 2.1. Delete only obsolete rows absent from the incoming snapshot, update matching existing identities, and insert only new identities. Other runs remain unchanged. This is not a global source-ID upsert, SCD Type 1, or a full database refresh. `load_runs` records attempts separately. The historical SQL column default for `load_type` remains `RUN_SCOPED_REPLACEMENT`; migration 005 explicitly writes the current strategy.
 
 ### 3.2 Changing, deleted and late-arriving data
 
-A rerun replaces the selected run's previous records, including records no longer present in its approved replacement. No global source deletion propagation, inactive-record filtering or SCD Type 1/2 mechanism is implemented. Source status fields are preserved where supplied. Late-arriving records may be loaded only as part of an approved transformation bundle. Missing required headers, malformed values or invalid relationships cause failure; unexpected extra CSV fields may be preserved in `source_record`. No schema-version compatibility check is implemented.
+A corrected approved snapshot can remove rows absent from that run's new bundle. No global source deletion propagation is implied. Late-arriving data must enter through an approved transformation handover. Invalid bundles are rejected as a whole; loading does not invent missing values or re-transform records.
 
-### 3.3 Dependencies and load order
+### 3.3 Dependencies
 
-Delete in actual order: `feed_records`, `vaccination_records`, `expenses`, `feed_summary`, `expense_summary`, `farm_expense_summary`, then `pig_batches`. Insert in the order in Section 1.4. Every non-null detail batch reference must exist in the incoming run's pig batch CSV; a parent in another run is insufficient. No unknown or substitute parent is created. NULL expense batch IDs remain NULL. Incremental extraction must supply required parent records through the approved handover; otherwise loading fails.
-
-For the expanded scope, delete financial estimates before their market-price and batch parents; insert market reports before financial estimates, and batch revenue before estimated profit. Include all ten tables in one transaction; this extension is pending.
+Same-run batch references must resolve to incoming parents. NULL expense batch references are allowed. Financial market-report references follow the applicable nullable foreign-key contract. Parent records precede dependent rows; deletion uses reverse dependency order.
 
 ### 3.4 Transaction and rollback
 
-`load_approved_bundle()` uses `conn.transaction()` for deletion, insertion and the success audit row. An exception before commit rolls back the transaction, preserving previously committed records for that run. Failure is recorded locally and, when possible, in a separate database transaction. The success transaction includes post-insert readback checks (Section 5) before the success audit and commit.
+The database-side RPC takes a transaction-scoped advisory lock and performs classification, selective deletion, updates, insertion and persisted-row reconciliation atomically. An insertion, readback or duration failure rolls back the snapshot write subtransaction. A failure audit may then be recorded separately from the rolled-back data changes. Previously committed data is preserved on rollback. A network timeout after submission does not prove rollback.
 
 ### 3.5 Rerun and idempotency
 
-Sequential reruns of the same approved run replace its data instead of appending it; audit attempts remain distinct. A direct load retry uses the same approved bundle. The scheduler retry command reuses the approved extraction run and reruns transformation and loading; this is orchestration outside the load stage, not re-transformation inside the loader. No automatic retry/backoff exists. `_lock_pipeline_run()` acquires `pg_advisory_xact_lock` using the schema namespace and pipeline run ID, serializing cooperating writers for the same run across connections. It does not prevent unrelated writers that bypass the lock; no lock timeout is configured here.
+A new load attempt for the same snapshot classifies matching identities as existing and updates them without inserting duplicates. A replay of an already recorded load attempt returns its receipt rather than repeating the write. Retry only explicitly retryable, known rolled-back failures according to configured limits. CLI defaults are three total attempts and 300 seconds between retries; the reported successful run explicitly used one attempt and zero wait. For ambiguous outcomes query `pipeline_load_status` using the unique load attempt ID before any replay. Do not blindly retry a potentially committed write.
 
 ## 4. Pre-Load Validation Checks
 
